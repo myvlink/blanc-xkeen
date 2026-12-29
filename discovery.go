@@ -1,0 +1,432 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type routerProfile struct {
+	Arch        string `json:"arch"`
+	Address     string `json:"address,omitempty"`
+	Prefix      int    `json:"prefix,omitempty"`
+	Bridge      string `json:"bridge,omitempty"`
+	URL         string `json:"url,omitempty"`
+	Policy      string `json:"policy,omitempty"`
+	PolicyName  string `json:"policyName,omitempty"`
+	Mark        string `json:"mark,omitempty"`
+	Table4      uint32 `json:"table4,omitempty"`
+	Table6      uint32 `json:"table6,omitempty"`
+	WAN         string `json:"wan,omitempty"`
+	PolicyError string `json:"policyError,omitempty"`
+	WANError    string `json:"wanError,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+type routerDiscovery struct {
+	transport     http.RoundTripper
+	run           func(stdin, name string, args ...string) (string, error)
+	sysNet, xkeen string
+}
+
+func (g *Guard) discovery() routerDiscovery {
+	return routerDiscovery{transport: g.transport, run: g.run, sysNet: "/sys/class/net", xkeen: "/opt/etc/init.d/S05xkeen"}
+}
+
+func entwareArch(arch string) string {
+	switch arch {
+	case "arm64":
+		return "aarch64-3.10"
+	case "mips":
+		return "mips-3.4"
+	case "mipsle":
+		return "mipsel-3.4"
+	default:
+		return arch
+	}
+}
+
+var (
+	errRCIUnavailable = errors.New("Локальный RCI KeeneticOS недоступен. Повторите проверку.")
+	errRCIInvalid     = errors.New("Не удалось проверить ответ локального RCI KeeneticOS.")
+	errHome           = errors.New("Не удалось подтвердить единственный частный мост Home с корректным адресом и маской IPv4.")
+	errHomeBridge     = errors.New("Не удалось подтвердить адрес и маску Home на одном локальном мосту Linux.")
+	bridgeID          = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,14}$`)
+)
+
+// Both endpoints are local, read-only and use the guard's proxy-free transport.
+func (d routerDiscovery) rci(ctx context.Context, path string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:79/rci/show/"+path, nil)
+	if err != nil || ctx.Err() != nil {
+		return nil, errRCIUnavailable
+	}
+	client := http.Client{Transport: d.transport, Timeout: 1500 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, errRCIUnavailable
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 500 {
+		return nil, errRCIUnavailable
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, errRCIInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return nil, errRCIUnavailable
+	}
+	if int64(len(data)) > limit {
+		return nil, errRCIInvalid
+	}
+	return data, nil
+}
+
+func numberedID(id, prefix string) bool {
+	n, ok := strings.CutPrefix(id, prefix)
+	v, err := strconv.ParseUint(n, 10, 32)
+	return ok && err == nil && n == strconv.FormatUint(v, 10)
+}
+
+func (p routerProfile) host() string { return net.JoinHostPort(p.Address, "9443") }
+
+// Both ends of the subnet must belong to the same RFC 1918 allocation.
+// The panel needs a host address with room for at least one other device.
+func (p routerProfile) network() (netip.Prefix, error) {
+	ip, err := netip.ParseAddr(p.Address)
+	if err != nil || !ip.Is4() || !ip.IsPrivate() || p.Prefix > 30 {
+		return netip.Prefix{}, errHome
+	}
+	minBits := map[byte]int{10: 8, 172: 12, 192: 16}[ip.As4()[0]]
+	if minBits == 0 || p.Prefix < minBits {
+		return netip.Prefix{}, errHome
+	}
+	lan := netip.PrefixFrom(ip, p.Prefix).Masked()
+	if ip == lan.Addr() || !lan.Contains(ip.Next()) {
+		return netip.Prefix{}, errHome
+	}
+	return lan, nil
+}
+
+type routerInterface struct {
+	key, id, level, global, gateway string
+}
+
+func readHome(data []byte) (routerProfile, []routerInterface, error) {
+	var p routerProfile
+	var home string
+	var interfaces []routerInterface
+	addresses := make(map[string]int)
+	ids := make(map[string]int)
+	for _, item := range configFields(data) {
+		fields := configFields(item.raw)
+		if fields == nil {
+			return routerProfile{}, nil, errHome
+		}
+		iface := routerInterface{key: item.name, id: fields["id"].text(), level: fields["security-level"].text(),
+			global: string(fields["global"].raw), gateway: string(fields["defaultgw"].raw)}
+		interfaces = append(interfaces, iface)
+		address := fields["address"].text()
+		addresses[address]++
+		ids[iface.id]++
+		name := fields["interface-name"].text()
+		if !strings.EqualFold(name, "Home") {
+			continue
+		}
+		if home != "" || name != "Home" || iface.key != iface.id || !numberedID(iface.id, "Bridge") ||
+			fields["type"].text() != "Bridge" || iface.level != "private" || iface.global != "false" ||
+			iface.gateway != "" && iface.gateway != "false" {
+			return routerProfile{}, nil, errHome
+		}
+		for _, status := range []string{"link", "state"} {
+			if v, ok := fields[status]; ok && v.text() != "up" {
+				return routerProfile{}, nil, errHome
+			}
+		}
+		mask, err := netip.ParseAddr(fields["mask"].text())
+		if err != nil || !mask.Is4() {
+			return routerProfile{}, nil, errHome
+		}
+		p.Prefix, _ = net.IPMask(mask.AsSlice()).Size()
+		p.Address = address
+		home = iface.id
+	}
+	if _, err := p.network(); err != nil || home == "" || addresses[p.Address] != 1 || ids[home] != 1 {
+		return routerProfile{}, nil, errHome
+	}
+	return p, interfaces, nil
+}
+
+func (d routerDiscovery) linuxBridge(p routerProfile) (string, error) {
+	data, err := d.run("", "/opt/sbin/ip", "-o", "-4", "addr", "show")
+	if err != nil || len(data) > 256<<10 {
+		return "", errHomeBridge
+	}
+	var bridge string
+	for line := range strings.SplitSeq(data, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 4 || f[2] != "inet" || !strings.HasPrefix(f[3], p.Address+"/") {
+			continue
+		}
+		scope := slices.Index(f, "scope")
+		index, ok := strings.CutSuffix(f[0], ":")
+		n, err := strconv.ParseUint(index, 10, 32)
+		if bridge != "" || !ok || err != nil || n == 0 || !bridgeID.MatchString(f[1]) ||
+			f[3] != p.Address+"/"+strconv.Itoa(p.Prefix) || scope < 4 || scope+1 >= len(f) ||
+			f[scope+1] != "global" || slices.Contains(f[scope+2:], "scope") {
+			return "", errHomeBridge
+		}
+		bridge = f[1]
+	}
+	if bridge == "" {
+		return "", errHomeBridge
+	}
+	info, err := os.Stat(filepath.Join(d.sysNet, bridge, "bridge"))
+	if err != nil || !info.IsDir() {
+		return "", errHomeBridge
+	}
+	return bridge, nil
+}
+
+// The HTTPS listener only needs Home. Retain a small interface summary for
+// full discovery so that it never has to request the interface list twice.
+func (d routerDiscovery) home(ctx context.Context) (routerProfile, []routerInterface, error) {
+	data, err := d.rci(ctx, "interface", 256<<10)
+	if err != nil {
+		return routerProfile{}, nil, err
+	}
+	p, interfaces, err := readHome(data)
+	if err != nil {
+		return routerProfile{}, nil, err
+	}
+	p.Bridge, err = d.linuxBridge(p)
+	if err != nil {
+		return routerProfile{}, nil, err
+	}
+	p.Arch = entwareArch(runtime.GOARCH)
+	p.URL = "https://" + p.host()
+	return p, interfaces, nil
+}
+
+var (
+	errPolicyName    = errors.New("Не удалось однозначно прочитать имя политики из S05xkeen. Проверьте значение name_policy.")
+	errPolicyBinding = errors.New("Нужна одна политика XKeen с уникальной меткой и отдельными таблицами IPv4 и IPv6.")
+	errWANBinding    = errors.New("Не удалось подтвердить единственный явный канал провайдера в политике XKeen.")
+	errWANDefault    = errors.New("Основной маршрут ведёт к другому провайдеру. Проверьте канал для прямых исключений.")
+	policyVariable   = regexp.MustCompile(`(^|[ \t;|&()])name_policy\b|[^[:alnum:]_$]name_policy[ \t]*[+:?]?=`)
+	policyLabel      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	providerID       = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*([./][A-Za-z0-9][A-Za-z0-9_-]*)*$`)
+)
+
+// S05xkeen is a shell script. Never source it or expand a value. XKeen's
+// default only applies if there is no name_policy assignment at all.
+func xkeenPolicyName(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "Xkeen", nil
+	}
+	const limit = 1 << 20
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return "", errPolicyName
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", errPolicyName
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || len(data) > limit {
+		return "", errPolicyName
+	}
+	var name string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") || !policyVariable.MatchString(line) {
+			continue
+		}
+		value, ok := strings.CutPrefix(line, "name_policy=")
+		if !ok || name != "" {
+			return "", errPolicyName
+		}
+		if i := strings.IndexByte(value, '#'); i > 0 && (value[i-1] == ' ' || value[i-1] == '\t') {
+			value = strings.TrimRight(value[:i], " \t")
+		}
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[0] == value[len(value)-1] {
+			value = value[1 : len(value)-1]
+		}
+		if !policyLabel.MatchString(value) {
+			return "", errPolicyName
+		}
+		name = value
+	}
+	if name == "" {
+		return "Xkeen", nil
+	}
+	return name, nil
+}
+
+func policyTable(f configField) uint32 {
+	n, err := strconv.ParseUint(string(f.raw), 10, 32)
+	// Do not select the system, XKeen TPROXY or our local fallback tables.
+	if err != nil || n == 111 || n == 43111 || n >= 253 && n <= 255 {
+		return 0
+	}
+	return uint32(n)
+}
+
+func (d routerDiscovery) policy(ctx context.Context, p *routerProfile) error {
+	name, err := xkeenPolicyName(d.xkeen)
+	if err != nil {
+		return err
+	}
+	data, err := d.rci(ctx, "ip/policy", 64<<10)
+	if err != nil {
+		return err
+	}
+	var id, description, mark string
+	var v4, v6 uint32
+	marks := make(map[string]bool)
+	tables4, tables6 := make(map[uint32]bool), make(map[uint32]bool)
+	for _, item := range configFields(data) {
+		fields := configFields(item.raw)
+		m := guardMark(fields["mark"].text())
+		t4, t6 := policyTable(fields["table4"]), policyTable(fields["table6"])
+		if !numberedID(item.name, "Policy") || m == "" || marks[m] || t4 == 0 || t6 == 0 || tables4[t4] || tables6[t6] {
+			return errPolicyBinding
+		}
+		marks[m], tables4[t4], tables6[t6] = true, true, true
+		if label := fields["description"].text(); strings.EqualFold(label, name) {
+			if id != "" || !policyLabel.MatchString(label) {
+				return errPolicyBinding
+			}
+			id, description, mark, v4, v6 = item.name, label, m, t4, t6
+		}
+	}
+	if id == "" {
+		return errPolicyBinding
+	}
+	p.Policy, p.PolicyName, p.Mark, p.Table4, p.Table6 = id, description, mark, v4, v6
+	return nil
+}
+
+type policyPermission struct {
+	index  int
+	wan    string
+	locked bool
+}
+
+// Remove only known terminal framing. The index lets boot protection compare
+// the remaining running and startup settings without retaining raw config.
+func policyLines(data string) []string {
+	if len(data) > 1<<20 || strings.Contains(data, "Command::Base error[") || strings.Contains(data, "Network::PolicyTable error[") {
+		return nil
+	}
+	data = strings.ReplaceAll(strings.ReplaceAll(data, "\x1b[K", ""), "\r\n", "\n")
+	if strings.ContainsRune(data, '\r') {
+		return nil
+	}
+	lines := strings.Split(strings.Trim(data, "\n"), "\n")
+	for len(lines) > 0 && strings.HasPrefix(lines[0], "! $$$ ") {
+		lines = lines[1:]
+	}
+	if len(lines) < 4 || lines[len(lines)-1] != "!" {
+		return nil
+	}
+	return lines
+}
+
+func findPolicyPermission(lines []string, policy, name string) (policyPermission, error) {
+	var result policyPermission
+	for i, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.EqualFold(fields[0], "ip") || !strings.EqualFold(fields[1], "policy") {
+			continue
+		}
+		if len(fields) != 3 || !numberedID(fields[2], "Policy") || line != "ip policy "+fields[2] {
+			return policyPermission{}, errWANBinding
+		}
+		if fields[2] != policy {
+			continue
+		}
+		if result.wan != "" || i+3 >= len(lines) || lines[i+3] != "!" {
+			return policyPermission{}, errWANBinding
+		}
+		description := strings.TrimLeft(lines[i+1], " \t")
+		action := strings.TrimLeft(lines[i+2], " \t")
+		label, ok := strings.CutPrefix(description, "description ")
+		if description == lines[i+1] || action == lines[i+2] || !ok || !policyLabel.MatchString(label) || !strings.EqualFold(label, name) {
+			return policyPermission{}, errWANBinding
+		}
+		action, locked := strings.CutPrefix(action, "no ")
+		wan, ok := strings.CutPrefix(action, "permit global ")
+		if !ok || len(wan) > 64 || !providerID.MatchString(wan) {
+			return policyPermission{}, errWANBinding
+		}
+		result = policyPermission{index: i + 2, wan: wan, locked: locked}
+	}
+	if result.wan == "" {
+		return policyPermission{}, errWANBinding
+	}
+	return result, nil
+}
+
+func (d routerDiscovery) provider(p routerProfile, interfaces []routerInterface) (string, error) {
+	data, err := d.run("", "/bin/ndmc", "-c", "show running-config")
+	if err != nil {
+		return "", errWANBinding
+	}
+	perm, err := findPolicyPermission(policyLines(data), p.Policy, p.PolicyName)
+	if err != nil {
+		return "", err
+	}
+	matched := false
+	for _, iface := range interfaces {
+		public := iface.level == "public" && iface.global == "true"
+		if public && iface.gateway != "" && iface.gateway != "true" && iface.gateway != "false" {
+			return "", errWANBinding
+		}
+		if strings.EqualFold(iface.id, perm.wan) || strings.EqualFold(iface.key, perm.wan) {
+			if matched || iface.id != perm.wan || iface.key != perm.wan || !public {
+				return "", errWANBinding
+			}
+			matched = true
+		}
+		// Direct exceptions use the main route. A denied policy channel
+		// may have no default route, but never accept a different active one.
+		if iface.gateway == "true" && iface.id != perm.wan {
+			return "", errWANDefault
+		}
+	}
+	if !matched {
+		return "", errWANBinding
+	}
+	return perm.wan, nil
+}
+
+func (d routerDiscovery) discover(ctx context.Context) (routerProfile, error) {
+	p, interfaces, err := d.home(ctx)
+	if err != nil {
+		return routerProfile{Arch: entwareArch(runtime.GOARCH), Error: err.Error()}, err
+	}
+	if err = d.policy(ctx, &p); err != nil {
+		p.PolicyError = err.Error()
+		return p, nil
+	}
+	p.WAN, err = d.provider(p, interfaces)
+	if err != nil {
+		p.WANError = err.Error()
+	}
+	return p, nil
+}

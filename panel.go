@@ -65,7 +65,12 @@ type panel struct {
 	closing            bool
 }
 
-func newPanel(config *ConfigManager) (*panel, error) {
+func newPanel(config *ConfigManager, profile routerProfile) (*panel, error) {
+	lan, err := profile.network()
+	if err != nil || !bridgeID.MatchString(profile.Bridge) {
+		return nil, errHome
+	}
+	host := profile.host()
 	if err := os.MkdirAll(config.StateDir, 0700); err != nil {
 		return nil, err
 	}
@@ -78,8 +83,8 @@ func newPanel(config *ConfigManager) (*panel, error) {
 		return nil, err
 	}
 	app := &panel{
-		host: panelAddr, origin: "https://" + panelAddr, password: password,
-		lan:    netip.MustParsePrefix("192.168.1.0/24"),
+		host: host, origin: "https://" + host, password: password,
+		lan:    lan,
 		config: config, fetch: fetchFeed, measure: runProbes,
 		sessions: make(map[string]time.Time), failed: make(map[netip.Addr]failures),
 		generation: randomToken(), locations: []Location{},

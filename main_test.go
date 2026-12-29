@@ -28,6 +28,10 @@ const (
 		"ss://unsupported#Отключён"
 )
 
+func testLAN() routerProfile {
+	return routerProfile{Address: "192.168.1.1", Prefix: 24, Bridge: "br0", URL: panelOrigin}
+}
+
 type webClient struct {
 	t      *testing.T
 	app    *panel
@@ -37,7 +41,7 @@ type webClient struct {
 func makePanel(t *testing.T) *webClient {
 	t.Helper()
 	m, _ := configFixture(t)
-	app, err := newPanel(m)
+	app, err := newPanel(m, testLAN())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +293,7 @@ func TestPanelFeedRefreshAndPrivateFiles(t *testing.T) {
 		t.Fatal("link not saved")
 	}
 	m := c.app.config
-	resumed, err := newPanel(m)
+	resumed, err := newPanel(m, testLAN())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,11 +355,11 @@ func TestPanelErrorsKeepStateAndHideInput(t *testing.T) {
 
 func TestPanelTLSIdentity(t *testing.T) {
 	dir := t.TempDir()
-	first, err := certificate(dir)
+	first, err := certificate(dir, testLAN().Address)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := certificate(dir)
+	second, err := certificate(dir, testLAN().Address)
 	if err != nil || !bytes.Equal(first.Certificate[0], second.Certificate[0]) {
 		t.Fatal("identity changed")
 	}
@@ -388,7 +392,7 @@ func TestPanelTLSUpgrade(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			first, err := certificate(dir)
+			first, err := certificate(dir, testLAN().Address)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -404,7 +408,7 @@ func TestPanelTLSUpgrade(t *testing.T) {
 			if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: previous}), 0600); err != nil {
 				t.Fatal(err)
 			}
-			got, err := certificate(dir)
+			got, err := certificate(dir, testLAN().Address)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -414,10 +418,10 @@ func TestPanelTLSUpgrade(t *testing.T) {
 			if !bytes.Equal(first.Leaf.RawSubjectPublicKeyInfo, got.Leaf.RawSubjectPublicKeyInfo) {
 				t.Fatal("panel key changed during certificate migration")
 			}
-			if got.Leaf.VerifyHostname(routerIP) != nil || got.Leaf.NotAfter.Sub(got.Leaf.NotBefore) > 825*24*time.Hour {
+			if got.Leaf.VerifyHostname(testLAN().Address) != nil || got.Leaf.NotAfter.Sub(got.Leaf.NotBefore) > 825*24*time.Hour {
 				t.Fatal("renewal failed to produce a compatible panel certificate")
 			}
-			restarted, err := certificate(dir)
+			restarted, err := certificate(dir, testLAN().Address)
 			if err != nil || !bytes.Equal(got.Certificate[0], restarted.Certificate[0]) {
 				t.Fatal("service restart changed the renewed certificate")
 			}
@@ -498,7 +502,7 @@ func TestPanelRefusedSaveKeepsPreviousFeed(t *testing.T) {
 	if after.Revision != s.Revision || len(after.Locations) != 3 || after.Locations[0].Name != s.Locations[0].Name {
 		t.Fatal("failed update changed active state")
 	}
-	if _, err := newPanel(c.app.config); err == nil {
+	if _, err := newPanel(c.app.config, testLAN()); err == nil {
 		t.Fatal("invalid state silently accepted")
 	}
 }
@@ -508,7 +512,7 @@ func TestPanelRejectsCorruptData(t *testing.T) {
 	path := c.app.stateFile()
 	for _, data := range []string{"{", "{}", "{\"nodes\":[{}]}"} {
 		writeConfigFile(t, path, data)
-		if _, err := newPanel(c.app.config); err == nil {
+		if _, err := newPanel(c.app.config, testLAN()); err == nil {
 			t.Fatal("corrupt data accepted")
 		}
 		checkConfigFile(t, path, data)
@@ -520,14 +524,14 @@ func TestPanelRejectsCorruptData(t *testing.T) {
 	if err := os.Chmod(pass, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newPanel(c.app.config); err != nil {
+	if _, err := newPanel(c.app.config, testLAN()); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(pass); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal("password left readable")
 	}
 	writeConfigFile(t, pass, "")
-	if _, err := newPanel(c.app.config); err == nil {
+	if _, err := newPanel(c.app.config, testLAN()); err == nil {
 		t.Fatal("empty password allowed")
 	}
 }
@@ -563,7 +567,7 @@ func TestPanelLoopbackTLS(t *testing.T) {
 	defer listener.Close()
 	c.app.lan = netip.MustParsePrefix("127.0.0.1/32")
 	server := panelServer(c.app)
-	identity, err := certificate(c.app.config.StateDir)
+	identity, err := certificate(c.app.config.StateDir, testLAN().Address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -620,7 +624,7 @@ func TestPanelFiltersPrivateQueryKeys(t *testing.T) {
 func TestPanelPreviouslySavedQueryToken(t *testing.T) {
 	c := makePanel(t)
 	writeConfigFile(t, c.app.stateFile(), `{"source":"https://feed.example/path?secret-link","nodes":[{"name":"Berlin-secret-link","id":"the-id","reason":"unsupported"}]}`)
-	resumed, err := newPanel(c.app.config)
+	resumed, err := newPanel(c.app.config, testLAN())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +644,7 @@ func TestPanelMasksStoredTransportTokensWithoutRewriting(t *testing.T) {
 		{"id":"e","name":"Node-AbCdEf","params":{"streamSettings":{"realitySettings":{"spiderX":"/abcdef/"}}}}
 	]}`
 	writeConfigFile(t, c.app.stateFile(), saved)
-	resumed, err := newPanel(c.app.config)
+	resumed, err := newPanel(c.app.config, testLAN())
 	if err != nil {
 		t.Fatal(err)
 	}

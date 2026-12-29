@@ -9,8 +9,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -24,9 +27,6 @@ import (
 )
 
 const (
-	routerIP  = "192.168.1.1"
-	panelAddr = routerIP + ":9443"
-
 	// Apple limits locally trusted TLS server certificates to 825 days,
 	// measured from NotBefore (including our one-day clock skew allowance).
 	maxPanelCertLifetime = 825 * 24 * time.Hour
@@ -73,8 +73,12 @@ func passwordFile(dir string) (string, error) {
 }
 
 // Keep the private key across renewals, including recovery after a first-boot interruption.
-func certificate(dir string) (tls.Certificate, error) {
+func certificate(dir, address string) (tls.Certificate, error) {
 	var empty tls.Certificate
+	ip, err := netip.ParseAddr(address)
+	if err != nil || !ip.Is4() || !ip.IsPrivate() {
+		return empty, errHome
+	}
 	keyPath, certPath := filepath.Join(dir, "key.pem"), filepath.Join(dir, "cert.pem")
 	keyData, err := readPrivateFile(keyPath)
 	if os.IsNotExist(err) {
@@ -106,7 +110,7 @@ func certificate(dir string) (tls.Certificate, error) {
 	certData, err := readPrivateFile(certPath)
 	if err == nil {
 		pair, err := tls.X509KeyPair(certData, keyData)
-		if err == nil && pair.Leaf != nil && pair.Leaf.VerifyHostname(routerIP) == nil &&
+		if err == nil && pair.Leaf != nil && pair.Leaf.VerifyHostname(address) == nil &&
 			pair.Leaf.NotAfter.Sub(pair.Leaf.NotBefore) <= maxPanelCertLifetime &&
 			!now.Before(pair.Leaf.NotBefore) && now.Add(30*24*time.Hour).Before(pair.Leaf.NotAfter) {
 			return pair, nil
@@ -118,7 +122,7 @@ func certificate(dir string) (tls.Certificate, error) {
 	tmpl := &x509.Certificate{
 		Subject:   pkix.Name{CommonName: "BlancVPN · XKeen"},
 		NotBefore: notBefore, NotAfter: notBefore.Add(panelCertLifetime),
-		IPAddresses: []net.IP{net.ParseIP(routerIP)}, KeyUsage: x509.KeyUsageDigitalSignature,
+		IPAddresses: []net.IP{net.IP(ip.AsSlice())}, KeyUsage: x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
@@ -157,29 +161,40 @@ func (l lanListener) Accept() (net.Conn, error) {
 	}
 }
 
-func run(ctx context.Context) error {
-	var listener net.Listener
+func (d routerDiscovery) listenHome(ctx context.Context, listen func(string, string) (net.Listener, error), retry time.Duration) (net.Listener, routerProfile, error) {
 	for {
-		var err error
-		listener, err = net.Listen("tcp4", panelAddr)
-		if err == nil {
-			break
+		profile, _, err := d.home(ctx)
+		if err == nil && ctx.Err() == nil {
+			listener, err := listen("tcp4", profile.host())
+			if !errors.Is(err, syscall.EADDRNOTAVAIL) {
+				return listener, profile, err
+			}
 		}
-		if !errors.Is(err, syscall.EADDRNOTAVAIL) {
-			return err
-		}
+		// Home may still be coming up, or it moved before bind. Always
+		// obtain a fresh snapshot before another attempt.
 		select {
 		case <-ctx.Done():
-			return nil
-		case <-time.After(3 * time.Second):
+			return nil, routerProfile{}, ctx.Err()
+		case <-time.After(retry):
 		}
 	}
-	defer listener.Close()
-	app, err := newPanel(newConfigManager())
+}
+
+func run(ctx context.Context) error {
+	guard := newGuard()
+	listener, profile, err := guard.discovery().listenHome(ctx, net.Listen, 3*time.Second)
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	cert, err := certificate(app.config.StateDir)
+	defer listener.Close()
+	app, err := newPanel(newConfigManager(guard), profile)
+	if err != nil {
+		return err
+	}
+	cert, err := certificate(app.config.StateDir, profile.Address)
 	if err != nil {
 		return err
 	}
@@ -210,9 +225,24 @@ func (app *panel) serve(ctx context.Context, listener net.Listener, cert tls.Cer
 	}
 }
 
+func (d routerDiscovery) detectCommand(args []string, out, stderr io.Writer) int {
+	if len(args) != 1 || args[0] != "detect" {
+		fmt.Fprintln(stderr, "Запустите blanc-xkeen [detect | guard {status|ensure|on|off|boot-on|boot-off}]")
+		return 2
+	}
+	profile, err := d.discover(context.Background())
+	if json.NewEncoder(out).Encode(profile) != nil || err != nil {
+		return 1
+	}
+	return 0
+}
+
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "guard" {
-		os.Exit(guardCommand(os.Args[2:]))
+	if len(os.Args) > 1 {
+		if os.Args[1] == "guard" {
+			os.Exit(guardCommand(os.Args[2:]))
+		}
+		os.Exit(newGuard().discovery().detectCommand(os.Args[1:], os.Stdout, os.Stderr))
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

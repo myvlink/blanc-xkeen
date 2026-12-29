@@ -135,6 +135,15 @@ class Service(unittest.TestCase):
         (self.proc / "41/exe").symlink_to("/bin/sh")  # чужой процесс с тем же именем
         (self.state / "password").write_text("existing")
         self.write(self.binary, """#!/bin/sh
+if [ "$*" = detect ]; then
+    echo detect >> "$TEST_ROOT/detections"
+    if [ "$HOME_DOWN" = 1 ]; then
+        echo '{"error":"Не удалось подтвердить Home."}'
+        exit 1
+    fi
+    echo '{"url":"https://10.13.6.9:9443","bridge":"br5","policy":"Policy7","wan":"GigabitEthernet0/Vlan2"}'
+    exit 0
+fi
 echo "$*" >> "$TEST_ROOT/guard-calls"
 case "$*" in
     "guard ensure")
@@ -325,6 +334,23 @@ sleep() {
         self.assertEqual((self.root / "signals").read_text().splitlines(), ["-TERM 42"])
         self.assertFalse(self.pidfile.exists())
 
+    def test_postinst_displays_detected_panel_without_exposing_access_data(self):
+        postinst = self.root / "postinst"
+        result = self.invoke("configure", script=postinst)
+        self.assertIn("https://10.13.6.9:9443", result.stdout)
+        self.assertIn("Policy7", result.stdout)
+        self.assertIn("GigabitEthernet0/Vlan2", result.stdout)
+        self.assertNotIn("existing", result.stdout + result.stderr)
+        self.assertEqual((self.root / "detections").read_text().splitlines(), ["detect"])
+        self.assertFalse(self.calls.exists())
+
+    def test_postinst_no_home_reports_wait_and_allows_service_retry(self):
+        result = self.invoke("configure", script=self.root / "postinst", HOME_DOWN="1")
+        self.assertIn("Home", result.stdout + result.stderr)
+        self.assertIn("повтор", result.stderr.lower())
+        self.assertNotIn("https://", result.stdout + result.stderr)
+        self.invoke("status")
+
     def test_install_restart_upgrade_and_remove(self):
         self.invoke("start", script=self.early)
         self.invoke("hook", script=self.hook, table="filter")
@@ -366,6 +392,7 @@ sleep() {
         self.marker.write_text("fff\n")
         self.invoke("configure", script=self.root / "postinst", IPKG_NO_SCRIPT="1")
         self.invoke("configure", script=self.root / "postinst", IPKG_INSTROOT="/staging")
+        self.assertFalse((self.root / "detections").exists())
         self.invoke("remove", script=self.root / "prerm", IPKG_NO_SCRIPT="1")
         self.invoke("remove", script=self.root / "prerm", IPKG_INSTROOT="/staging")
         self.assertFalse(self.calls.exists())

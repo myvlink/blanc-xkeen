@@ -170,7 +170,7 @@ func TestPanelProbeSnapshotLifecycle(t *testing.T) {
 			t.Fatalf("lost in-memory results: %+v", view)
 		}
 	}
-	other, err := newPanel(c.app.config)
+	other, err := newPanel(c.app.config, testLAN())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestPanelProbeShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	cert, err := certificate(c.app.config.StateDir)
+	cert, err := certificate(c.app.config.StateDir, testLAN().Address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,7 +410,7 @@ func TestPanelGuardSessionRotation(t *testing.T) {
 	if err := os.Remove(filepath.Join(m.StateDir, "password")); err != nil {
 		t.Fatal(err)
 	}
-	app, err := newPanel(m)
+	app, err := newPanel(m, testLAN())
 	if err != nil {
 		t.Fatal(err)
 	}

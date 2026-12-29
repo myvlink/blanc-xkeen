@@ -33,9 +33,9 @@ type ConfigManager struct {
 	Restart       func() error
 }
 
-func newConfigManager() *ConfigManager {
+func newConfigManager(guard *Guard) *ConfigManager {
 	return &ConfigManager{
-		Guard:    newGuard(),
+		Guard:    guard,
 		Dir:      "/opt/etc/xray/configs",
 		StateDir: "/opt/etc/blanc-xkeen",
 		Test: func(dir string) error {
@@ -137,6 +137,7 @@ func maskComments(src []byte) []byte {
 }
 
 type configField struct {
+	name  string // Original spelling matters for case-sensitive RCI identifiers.
 	raw   json.RawMessage
 	start int
 }
@@ -164,7 +165,7 @@ func configFields(data []byte) map[string]configField {
 		if _, exists := fields[name]; exists || d.Decode(&raw) != nil {
 			return nil
 		}
-		fields[name] = configField{raw, int(d.InputOffset()) - len(raw)}
+		fields[name] = configField{name: key.(string), raw: raw, start: int(d.InputOffset()) - len(raw)}
 	}
 	return fields
 }
@@ -192,7 +193,7 @@ func activeOutbound(data []byte) (configField, error) {
 		if target.raw != nil || fields["protocol"].text() != "vless" {
 			return configField{}, invalid
 		}
-		target = configField{raw, list.start + int(d.InputOffset()) - len(raw)}
+		target = configField{raw: raw, start: list.start + int(d.InputOffset()) - len(raw)}
 	}
 	if target.raw == nil {
 		return target, invalid

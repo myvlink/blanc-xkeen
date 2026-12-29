@@ -1,4 +1,7 @@
 #!/bin/sh
 [ "$IPKG_NO_SCRIPT" = 1 ] && exit 0
 case "$IPKG_INSTROOT" in ""|/) ;; *) exit 0 ;; esac
-exec /opt/etc/init.d/S96blanc-xkeen start
+/opt/etc/init.d/S96blanc-xkeen start || exit $?
+if ! /opt/sbin/blanc-xkeen detect; then
+    echo 'Домашняя сеть пока не подтверждена. Панель повторит проверку при запуске.' >&2
+fi

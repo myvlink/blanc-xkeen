@@ -40,7 +40,7 @@ func TestLocationIdentitySurvivesRefresh(t *testing.T) {
 	feed = rotatingNode(tokyo, "three.test", "aa01") + "\n" + rotatingNode(la, "four.test", "cc01")
 	s = c.state("refresh", s.action())
 	checkOld(s, 1)
-	reloaded, err := newPanel(c.app.config)
+	reloaded, err := newPanel(c.app.config, testLAN())
 	if err != nil {
 		t.Fatal(err)
 	}
