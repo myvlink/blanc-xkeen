@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,15 +11,18 @@ import (
 	"time"
 )
 
+var errUpdateState = errors.New("Не удалось проверить состояние обновления. Проверьте накопитель /opt и повторите попытку.")
+
 type updateState struct {
-	Installed  string `json:"installed"`
-	Checked    bool   `json:"checked"`
-	Available  string `json:"available,omitempty"`
-	ID         string `json:"id,omitempty"`
-	Installing bool   `json:"installing"`
-	Target     string `json:"target,omitempty"`
-	Result     string `json:"result,omitempty"`
-	Error      string `json:"error,omitempty"`
+	Unavailable bool   `json:"unavailable,omitempty"`
+	Installed   string `json:"installed"`
+	Checked     bool   `json:"checked"`
+	Available   string `json:"available,omitempty"`
+	ID          string `json:"id,omitempty"`
+	Installing  bool   `json:"installing"`
+	Target      string `json:"target,omitempty"`
+	Result      string `json:"result,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
 type panelUpdates interface {
@@ -45,7 +49,11 @@ func newPanelUpdater(home routerProfile) *panelUpdater {
 }
 
 func (u *panelUpdater) Check(ctx context.Context, revision string) error {
-	if u.Busy() {
+	status := u.system.status()
+	if status.Unavailable {
+		return errUpdateState
+	}
+	if status.Installing {
 		return errUpdateBusy
 	}
 	u.offer, u.expires = nil, time.Time{}
@@ -68,7 +76,7 @@ func (u *panelUpdater) State(revision string) updateState {
 		s = updateState{}
 	}
 	s.Installed = packageVersion
-	if !s.Installing && revision == u.revision && time.Now().Before(u.expires) {
+	if !s.Unavailable && !s.Installing && revision == u.revision && time.Now().Before(u.expires) {
 		s = updateState{Installed: packageVersion, Checked: true}
 		if u.offer != nil {
 			s.Available, s.ID = u.offer.Version, u.id
@@ -85,11 +93,11 @@ func (u *panelUpdater) Start(id, revision string) error {
 	}
 	lock, err := u.system.openDir(true)
 	if err != nil {
-		return errUpdateLaunch
+		return errUpdateState
 	}
 	defer lock.Close()
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return errUpdateBusy
+	if err := tryUpdateLock(lock, syscall.LOCK_EX); err != nil {
+		return err
 	}
 	req := updateRequest{Offer: *u.offer, Home: u.home}
 	u.offer, u.expires = nil, time.Time{}
@@ -109,8 +117,13 @@ func (u *panelUpdater) Start(id, revision string) error {
 func (s updateSystem) dir() string { return filepath.Join(s.root, "var/blanc-xkeen-update") }
 
 func (s updateSystem) openDir(create bool) (*os.File, error) {
-	if !trustedDir(s.root, false) || !trustedDir(filepath.Join(s.root, "var"), false) {
-		return nil, errUpdateLaunch
+	for _, path := range []string{s.root, filepath.Join(s.root, "var")} {
+		if !trustedDir(path, false) {
+			if _, err := os.Lstat(path); err != nil {
+				return nil, err
+			}
+			return nil, errUpdateState
+		}
 	}
 	dir := s.dir()
 	if create {
@@ -189,11 +202,18 @@ func (s updateSystem) record() (updateRecord, error) {
 // not retry opkg, restore a backup or write anything to disk.
 func (s updateSystem) status() updateState {
 	lock, err := s.openDir(false)
-	if err != nil {
+	if os.IsNotExist(err) {
 		return updateState{}
 	}
+	if err != nil {
+		return updateState{Unavailable: true, Error: errUpdateState.Error()}
+	}
 	defer lock.Close()
-	busy := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == syscall.EWOULDBLOCK
+	err = tryUpdateLock(lock, syscall.LOCK_SH)
+	if err != nil && err != errUpdateBusy {
+		return updateState{Unavailable: true, Error: errUpdateState.Error()}
+	}
+	busy := err == errUpdateBusy
 	r, err := s.record()
 	if busy {
 		return updateState{Installing: true, Target: r.Target}
@@ -222,8 +242,8 @@ func (s updateSystem) worker(lock *os.File, req updateRequest) error {
 	// The lock must already be held through the inherited open file
 	// description. Never turn a stale marker into a new installation.
 	if e1 != nil || e2 != nil || !os.SameFile(a, b) ||
-		syscall.Flock(int(dir.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) != syscall.EWOULDBLOCK ||
-		syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		tryUpdateLock(dir, syscall.LOCK_SH) != errUpdateBusy ||
+		tryUpdateLock(lock, syscall.LOCK_EX) != nil {
 		return errUpdateLaunch
 	}
 	r, err := s.record()
@@ -235,4 +255,15 @@ func (s updateSystem) worker(lock *os.File, req updateRequest) error {
 		return err
 	}
 	return s.save(r.Target, "updated", nil)
+}
+
+func tryUpdateLock(f *os.File, mode int) error {
+	switch syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB) {
+	case nil:
+		return nil
+	case syscall.EWOULDBLOCK:
+		return errUpdateBusy
+	default:
+		return errUpdateState
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -521,5 +522,56 @@ func TestUpdateSyncsStatusAndTopLevelDirectoryBeforeLaunch(t *testing.T) {
 				t.Fatalf("launch=%t, err=%v", launched, err)
 			}
 		})
+	}
+}
+
+func TestUpdateUnavailableDoesNotLookLikeBusyOrHideAStorageError(t *testing.T) {
+	w := testUpdater(t)
+	id := w.check()
+	// A missing update directory is normal on first launch. Reading status
+	// must not create it or consult opkg or GitHub.
+	if _, err := os.Lstat(w.dir()); !os.IsNotExist(err) {
+		t.Fatal("status created an update directory")
+	}
+	if err := os.Symlink(t.TempDir(), w.dir()); err != nil {
+		t.Fatal(err)
+	}
+	w.f.requests = nil
+	s := w.u.State("r1")
+	if !s.Unavailable || s.Error != errUpdateState.Error() || s.Installing || s.ID != "" || w.u.Busy() {
+		t.Fatalf("unexpected status %+v", s)
+	}
+	if err := w.u.Check(t.Context(), "r1"); err != errUpdateState || len(w.f.requests) > 0 {
+		t.Fatalf("unsafe check %v", err)
+	}
+	if err := w.u.Start(id, "r1"); err != errUpdateState {
+		t.Fatalf("unsafe start %v", err)
+	}
+	if err := os.Remove(w.dir()); err != nil {
+		t.Fatal(err)
+	}
+	if s := w.u.State("r1"); s.Unavailable || s.Installing {
+		t.Fatalf("first launch %+v", s)
+	}
+	if err := os.Remove(filepath.Dir(w.dir())); err != nil {
+		t.Fatal(err)
+	}
+	if s := w.u.State("r1"); s.Unavailable || s.Installing {
+		t.Fatalf("updater absent %+v", s)
+	}
+}
+
+func TestUpdateLockFailureIsNotContention(t *testing.T) {
+	f, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []int{syscall.LOCK_EX, syscall.LOCK_SH} {
+		if err := tryUpdateLock(f, mode); err != errUpdateState {
+			t.Errorf("lock mode %d, err %v", mode, err)
+		}
 	}
 }
