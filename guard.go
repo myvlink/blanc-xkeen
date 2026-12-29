@@ -552,6 +552,32 @@ func (g *Guard) restoreWithoutRCI(saved guardBinding, partial routerProfile) err
 	return errGuardRCI
 }
 
+// Keep 1.4.4 markers intact until both layers can be verified. A bare
+// mark needs the original boot marker and a live, matching provider.
+func (g *Guard) preserveBootFilter(saved guardBinding, owner bootBinding, p routerProfile) error {
+	if !saved.legacy() {
+		_, err := g.reconcile(saved, p)
+		return err
+	}
+	if owner.Pending != "" || !owner.matches(p) {
+		return errBootBinding
+	}
+	current, err := g.tables(saved)
+	if err != nil || current.matches(saved.Mark) {
+		return err
+	}
+	if !g.unchanged(p) {
+		return errGuardChanged
+	}
+	if ok, live, err := g.saved(); err != nil || !ok || live != saved {
+		return errGuardBinding
+	}
+	if data, _, err := readMarker(g.bootPath()); err != nil || string(data) != "Policy0 PPPoE0\n" {
+		return errBootBinding
+	}
+	return g.update(current, saved, saved.Mark)
+}
+
 func (g *Guard) Ensure() error          { return g.set(true, true, nil) }
 func (g *Guard) Set(enabled bool) error { return g.set(enabled, false, nil) }
 
@@ -643,9 +669,9 @@ func (g *Guard) set(enabled, ensure bool, expected *routerProfile) error {
 			if bootErr != nil {
 				// Preserve the filter on provider trouble. No mark rotation,
 				// native permission change or direct rules without full proof.
-				if ensure && saved.allows(p.Mark) && !saved.legacy() {
-					if _, e = g.reconcile(saved, p); e != nil {
-						return e
+				if ensure && saved.allows(p.Mark) {
+					if err := g.preserveBootFilter(saved, owner, p); err != nil {
+						return err
 					}
 				}
 				return bootErr

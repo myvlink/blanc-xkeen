@@ -792,6 +792,31 @@ func TestBootExternalPermissionChangeNeedsAttention(t *testing.T) {
 	}
 }
 
+func (d *guardDevice) checkOnlyFilterRecovery(want [2]string, restore bool) {
+	t := d.t
+	t.Helper()
+	guard, boot := d.marker("guard.enabled"), d.marker("boot.enabled")
+	mangle, rule, route := d.mangle, d.rule, d.route
+	d.writes = nil
+	d.cli("ensure", 1)
+	if !restore {
+		d.noWrites()
+	} else if d.filter != want {
+		t.Fatal("failed to restore both original filters", d.writes)
+	}
+	if st := d.g.Status(); st.Active != restore || st.BootActive || st.BootError == "" {
+		t.Fatal("incorrect recovery status", st)
+	}
+	if guard != d.marker("guard.enabled") || boot != d.marker("boot.enabled") || mangle != d.mangle || rule != d.rule || route != d.route {
+		t.Fatal("modified boot rules or saved intent")
+	}
+	for _, cmd := range d.writes {
+		if !strings.HasPrefix(cmd, "/opt/sbin/ipset ") && !strings.HasSuffix(cmd, "tables-restore --noflush") {
+			t.Fatal("unexpected boot change", cmd)
+		}
+	}
+}
+
 func TestGuardRestoresOnlyFilterOnBootFailure(t *testing.T) {
 	for _, scenario := range []string{"permitted", "running only", "startup only", "startup unavailable", "different mark", "different startup", "damaged owner"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -822,50 +847,38 @@ func TestGuardRestoresOnlyFilterOnBootFailure(t *testing.T) {
 				writeConfigFile(t, d.g.bootPath(), "broken\n")
 				restore = false
 			}
-			guard, boot := d.marker("guard.enabled"), d.marker("boot.enabled")
-			mangle, rule, route := d.mangle, d.rule, d.route
-			d.writes = nil
-			d.cli("ensure", 1)
-			if !restore {
-				d.noWrites()
-			} else if d.filter != want {
-				t.Fatal("failed to restore both original filters", d.writes)
-			}
-			if st := d.g.Status(); st.Active != restore || st.BootActive || st.BootError == "" {
-				t.Fatal("incorrect recovery status", st)
-			}
-			if guard != d.marker("guard.enabled") || boot != d.marker("boot.enabled") || mangle != d.mangle || rule != d.rule || route != d.route {
-				t.Fatal("modified boot rules or saved intent")
-			}
-			for _, cmd := range d.writes {
-				if !strings.HasPrefix(cmd, "/opt/sbin/ipset ") && !strings.HasSuffix(cmd, "tables-restore --noflush") {
-					t.Fatal("unexpected boot change", cmd)
-				}
-			}
+			d.checkOnlyFilterRecovery(want, restore)
 		})
 	}
+}
+
+func legacyUltraPair(t *testing.T, name string) (*guardDevice, string) {
+	t.Helper()
+	d := testGuardDevice(t)
+	mapping := strings.NewReplacer("Policy7", "Policy0", "Xkeen", name, "4103", "4096", "7103", "4096", "br5", "br0", d.wan, "PPPoE0")
+	d.policy, d.bridge, d.wan, d.table = "Policy0", "br0", "PPPoE0", [2]string{"4096", "4096"}
+	d.interfaces, d.policies, d.addresses = mapping.Replace(d.interfaces), mapping.Replace(d.policies), mapping.Replace(d.addresses)
+	d.running = mapping.Replace(d.running)
+	d.connected[0], d.mainRoutes[0] = mapping.Replace(d.connected[0]), mapping.Replace(d.mainRoutes[0])
+	d.startup = d.running
+	d.mangle[1] = "-A PREROUTING -j _NDM_HOTSPOT_PRERT\n"
+	d.script("#!/bin/sh\nname_policy=\"xkeen\"\n_uname_r=\"$(uname -r)\"\ntable_id=\"111\"\ntable_mark=\"0x111\"\ninject_var table_mark \"$table_mark\"\ninject_var table_id \"$table_id\"\necho \"$(( table_mark ))\"\n")
+	if err := os.MkdirAll(filepath.Join(d.d.sysNet, "br0", "bridge"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	d.cli("on", 0)
+	permit := d.running
+	d.cli("boot-on", 0)
+	writeConfigFile(t, d.g.path(), "1a2b\n")
+	writeConfigFile(t, d.g.bootPath(), "Policy0 PPPoE0\n")
+	d.writes = nil
+	return d, permit
 }
 
 func TestBootLegacyUltraPair(t *testing.T) {
 	for _, name := range []string{"Xkeen", "XKEEN", "xkeen"} {
 		t.Run(name, func(t *testing.T) {
-			d := testGuardDevice(t)
-			mapping := strings.NewReplacer("Policy7", "Policy0", "Xkeen", name, "4103", "4096", "7103", "4096", "br5", "br0", d.wan, "PPPoE0")
-			d.policy, d.bridge, d.wan, d.table = "Policy0", "br0", "PPPoE0", [2]string{"4096", "4096"}
-			d.interfaces, d.policies, d.addresses = mapping.Replace(d.interfaces), mapping.Replace(d.policies), mapping.Replace(d.addresses)
-			d.running = mapping.Replace(d.running)
-			d.connected[0], d.mainRoutes[0] = mapping.Replace(d.connected[0]), mapping.Replace(d.mainRoutes[0])
-			d.startup = d.running
-			d.mangle[1] = "-A PREROUTING -j _NDM_HOTSPOT_PRERT\n"
-			d.script("#!/bin/sh\nname_policy=\"xkeen\"\n_uname_r=\"$(uname -r)\"\ntable_id=\"111\"\ntable_mark=\"0x111\"\ninject_var table_mark \"$table_mark\"\ninject_var table_id \"$table_id\"\necho \"$(( table_mark ))\"\n")
-			if err := os.MkdirAll(filepath.Join(d.d.sysNet, "br0", "bridge"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			d.cli("on", 0)
-			d.cli("boot-on", 0)
-			writeConfigFile(t, d.g.path(), "1a2b\n")
-			writeConfigFile(t, d.g.bootPath(), "Policy0 PPPoE0\n")
-			d.writes = nil
+			d, _ := legacyUltraPair(t, name)
 			if !strings.Contains(d.cli("status", 0), `"bootActive":true`) {
 				t.Fatal("not active")
 			}
@@ -881,6 +894,64 @@ func TestBootLegacyUltraPair(t *testing.T) {
 			d.cli("boot-off", 0)
 			d.cli("off", 0)
 			d.cli("status", 0)
+		})
+	}
+}
+
+func TestBootLegacyFilterRecovery(t *testing.T) {
+	for _, scenario := range []string{
+		"permitted", "running only", "startup only", "startup unavailable",
+		"RCI unavailable", "running unavailable", "other mark", "other bridge", "other provider",
+		"other startup", "other owner", "mixed markers", "pending", "foreign filter", "WAN changed during check",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			d, permit := legacyUltraPair(t, "XKEEN")
+			want := d.filter
+			d.filter = [2]string{guardBase, guardBase}
+			d.mangle[0] = "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
+			d.rule[1], d.route[1] = "", ""
+			d.running = permit
+			restore := false
+			switch scenario {
+			case "permitted":
+				d.startup, restore = permit, true
+			case "running only":
+				restore = true
+			case "startup only":
+				d.running, d.startup, restore = d.startup, permit, true
+			case "startup unavailable":
+				d.running, d.fail, restore = d.startup, "startup", true
+			case "RCI unavailable":
+				d.interfaceCode = 503
+			case "running unavailable":
+				d.fail = "ndmc"
+			case "other mark":
+				d.policies = strings.Replace(d.policies, "00001A2B", "ba31", 1)
+			case "other bridge":
+				d.addresses = strings.ReplaceAll(d.addresses, "br0", "br5")
+			case "other provider":
+				d.running = strings.Replace(permit, d.wan, "PPPoE2", 1)
+			case "other startup":
+				d.startup = strings.Replace(d.startup, d.wan, "PPPoE2", 1)
+			case "other owner", "mixed markers", "pending":
+				owner := trialProfile.bootBinding()
+				if scenario == "pending" {
+					owner.Pending = "disable"
+				} else if scenario == "other owner" {
+					owner.WAN = "PPPoE2"
+				}
+				writeConfigFile(t, d.g.bootPath(), string(markerBytes(owner)))
+			case "foreign filter":
+				d.filter[1] = strings.Replace(want[1], "0x1a2b", "0x999", 1)
+			case "WAN changed during check":
+				d.before = func(cmd string) {
+					if cmd == "/opt/sbin/ip6tables -w -t filter -S" {
+						d.running = strings.Replace(permit, d.wan, "PPPoE2", 1)
+						d.before = nil
+					}
+				}
+			}
+			d.checkOnlyFilterRecovery(want, restore)
 		})
 	}
 }
