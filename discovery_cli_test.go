@@ -142,8 +142,51 @@ func TestPanelTLSAddressChangeKeepsKeyAndAccess(t *testing.T) {
 	}
 }
 
+func startContendedEarlyGuard(t *testing.T, d *guardDevice) {
+	t.Helper()
+	// A concurrent S04 holds the same directory lock while its
+	// xtables read times out. Give it an independent command log.
+	early := testGuardDevice(t)
+	early.g.dir = d.g.dir
+	reading, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	early.g.run = func(in, name string, args ...string) (string, error) {
+		switch name {
+		case "/opt/sbin/iptables":
+			close(reading)
+			<-release
+			return "", syscall.ETIMEDOUT
+		case "/opt/sbin/ip6tables":
+			return "", syscall.ETIMEDOUT
+		}
+		return early.run(in, name, args...)
+	}
+	go func() { done <- early.g.Ensure() }()
+	select {
+	case err := <-done:
+		t.Fatal("expected S04 to start reading xtables", err)
+	case <-reading:
+	}
+	time.AfterFunc(40*time.Millisecond, func() { close(release) })
+	t.Cleanup(func() {
+		if err := <-done; err != errGuardRules {
+			t.Error("unexpected early result", err)
+		}
+		early.noWrites()
+	})
+	d.before = func(cmd string) {
+		if strings.Contains(cmd, "tables -w") {
+			select {
+			case <-release:
+			default:
+				t.Fatal("raced early xtables check")
+			}
+		}
+	}
+}
+
 func TestDaemonRestoresGuardWhenHomeArrives(t *testing.T) {
-	for _, scenario := range []string{"first install", "healthy", "late", "late boot", "conflict", "damaged"} {
+	for _, scenario := range []string{"first install", "healthy", "late", "late boot", "busy", "conflict", "damaged"} {
 		t.Run(scenario, func(t *testing.T) {
 			d := testGuardDevice(t)
 			if scenario != "first install" {
@@ -167,6 +210,8 @@ func TestDaemonRestoresGuardWhenHomeArrives(t *testing.T) {
 			switch scenario {
 			case "late boot":
 				d.mangle[0] = "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
+			case "busy":
+				startContendedEarlyGuard(t, d)
 			case "conflict":
 				d.policies = strings.Replace(d.policies, "Policy7", "Policy8", 1)
 			case "damaged":
@@ -191,7 +236,7 @@ func TestDaemonRestoresGuardWhenHomeArrives(t *testing.T) {
 				t.Fatal("expected one recovery attempt on mismatch", d.reads)
 			}
 			switch scenario {
-			case "late", "late boot":
+			case "late", "late boot", "busy":
 				if d.filter != wantFilter || d.mangle != wantDirect {
 					t.Fatal("failed to restore previous protection", d.writes)
 				}
@@ -203,6 +248,9 @@ func TestDaemonRestoresGuardWhenHomeArrives(t *testing.T) {
 			default:
 				d.noWrites()
 				if scenario == "first install" {
+					if strings.Join(d.reads, ",") != "interface,ip" {
+						t.Fatal("probed guard settings without intent", d.reads)
+					}
 					if _, err := os.Stat(d.g.path()); !os.IsNotExist(err) {
 						t.Fatal("activated protection on first install")
 					}
