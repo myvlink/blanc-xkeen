@@ -321,12 +321,22 @@ func literalPolicyName(script string) (string, error) {
 		if strings.HasSuffix(line, "\\") {
 			initial = false
 			var logical strings.Builder
-			for strings.HasSuffix(line, "\\") {
-				logical.WriteString(strings.TrimSuffix(line, "\\"))
+			// A trailing backslash in a comment does not join the next
+			// line. Check each physical line as well as the joined form.
+			for {
+				if policyVariable.MatchString(line) {
+					return "", errPolicyName
+				}
+				part, more := strings.CutSuffix(line, "\\")
+				logical.WriteString(part)
+				if !more {
+					break
+				}
 				line, script, _ = strings.Cut(script, "\n")
 			}
-			logical.WriteString(line)
-			if policyVariable.MatchString(logical.String()) {
+			// The comment may also hide the start of a split assignment.
+			joined := logical.String()
+			if policyVariable.MatchString(joined) || strings.Contains(joined, "name_policy=") {
 				return "", errPolicyName
 			}
 			continue
