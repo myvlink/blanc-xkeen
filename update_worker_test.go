@@ -129,7 +129,7 @@ func TestUpdateCheckVerifiesLocalPackageAndABI(t *testing.T) {
 		"mismatch":             func(w *workerFixture) { w.arch = "arch mipsel-3.4 100\n" },
 		"invalid syntax":       func(w *workerFixture) { w.arch += "arch all -1\n" },
 		"different executable": func(w *workerFixture) { w.u.system.arch = "mips-3.4" },
-		"other revision":       func(w *workerFixture) { w.installed = "blanc-xkeen - 1.6.0-10\n" },
+		"other revision":       func(w *workerFixture) { w.installed = "blanc-xkeen - " + packageVersion + "0\n" },
 		"two installed":        func(w *workerFixture) { w.installed += w.installed },
 		"opkg unavailable":     func(w *workerFixture) { w.failCommand = "list-installed blanc-xkeen" },
 		"missing dependency":   func(w *workerFixture) { w.ca = "" },
@@ -154,7 +154,7 @@ func TestUpdateWorkerPreflightAndOutcome(t *testing.T) {
 	}{
 		{"invalid signature", func(w *workerFixture, r *updateRequest) { r.Offer.Signature[0]++ }, errReleaseSignature, 0},
 		{"changed arch", func(w *workerFixture, r *updateRequest) { w.arch = "arch mips-3.4 1" }, errUpdateLocal, 0},
-		{"version drift", func(w *workerFixture, r *updateRequest) { w.installed = "blanc-xkeen - 1.10.0-2\n" }, errUpdateLocal, 0},
+		{"version drift", func(w *workerFixture, r *updateRequest) { w.installed = "blanc-xkeen - " + fixtureNext + "\n" }, errUpdateLocal, 0},
 		{"disk full", func(w *workerFixture, r *updateRequest) {
 			w.u.system.space = func(string) (int64, error) { return 1, nil }
 		}, errUpdateSpace, 0},

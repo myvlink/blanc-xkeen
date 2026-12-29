@@ -24,9 +24,24 @@ import (
 
 const (
 	fixtureLatest = "https://api.github.com/repos/myvlink/blanc-xkeen/releases/latest"
-	fixtureBase   = "https://github.com/myvlink/blanc-xkeen/releases/download/v1.10.0/"
 	fixtureCDN    = "https://release-assets.githubusercontent.com/github-production-release-asset/123/abc?token=secret"
 )
+
+var (
+	fixtureCurrent, _, _ = strings.Cut(packageVersion, "-")
+	fixtureFuture        = nextFixtureRelease(fixtureCurrent)
+	fixtureNext          = fixtureFuture + "-2"
+	fixtureBase          = "https://github.com/myvlink/blanc-xkeen/releases/download/v" + fixtureFuture + "/"
+)
+
+// Keep the 1.9 → 1.10 numeric comparison while advancing with VERSION.
+func nextFixtureRelease(version string) string {
+	var major, minor, patch uint64
+	if _, err := fmt.Sscanf(version, "%d.%d.%d", &major, &minor, &patch); err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("%d.%d.0", major, max(10, minor+1))
+}
 
 type releaseFixture struct {
 	t                        *testing.T
@@ -47,11 +62,11 @@ func testRelease(t *testing.T, arch string) *releaseFixture {
 	}
 	f := &releaseFixture{t: t, private: private, ipk: []byte("test package")}
 	f.client = releaseClient{transport: f, key: public}
-	f.name = "blanc-xkeen_1.10.0-2_" + arch + ".ipk"
+	f.name = "blanc-xkeen_" + fixtureNext + "_" + arch + ".ipk"
 	f.digest = fmt.Sprintf("%x", sha256.Sum256(f.ipk))
 	f.asset = map[string]any{"name": f.name, "state": "uploaded", "size": len(f.ipk), "digest": "sha256:" + f.digest,
 		"browser_download_url": "https://example.invalid/secret"}
-	f.release = map[string]any{"tag_name": "v1.10.0", "draft": false, "prerelease": false, "assets": []any{f.asset}}
+	f.release = map[string]any{"tag_name": "v" + fixtureFuture, "draft": false, "prerelease": false, "assets": []any{f.asset}}
 	f.manifest = []byte(f.digest + "  " + f.name + "\n" + strings.Repeat("a", 64) + "  install.sh\n")
 	f.signature = ed25519.Sign(private, f.manifest)
 	return f
@@ -120,7 +135,7 @@ func TestReleaseCheckAndDownload(t *testing.T) {
 			f := testRelease(t, arch)
 			f.release["assets"] = []any{map[string]any{"name": "install.sh"}, f.asset, map[string]any{"name": "source.zip"}}
 			offer := f.check(arch)
-			if offer.Version != "1.10.0-2" || offer.Arch != arch || offer.Digest != f.digest || offer.Size != int64(len(f.ipk)) ||
+			if offer.Version != fixtureNext || offer.Arch != arch || offer.Digest != f.digest || offer.Size != int64(len(f.ipk)) ||
 				!bytes.Equal(offer.Manifest, f.manifest) || !bytes.Equal(offer.Signature, f.signature) {
 				t.Fatalf("incomplete offer %+v", offer)
 			}
@@ -151,7 +166,7 @@ func TestReleaseCheckAndDownload(t *testing.T) {
 }
 
 func TestReleaseOlderOrEqualDoesNotFetchManifest(t *testing.T) {
-	for _, tag := range []string{"v1.5.0", "v1.5.100", "v1.6.0", "v0.99.99"} {
+	for _, tag := range []string{"v1.5.0", "v1.5.100", "v1.6.0", "v0.99.99", "v" + fixtureCurrent} {
 		f := testRelease(t, "mips-3.4")
 		f.release["tag_name"] = tag
 		delete(f.release, "assets")
@@ -178,10 +193,12 @@ func TestReleaseRequiresExactStablePackage(t *testing.T) {
 		"prerelease absent": func(f *releaseFixture) { delete(f.release, "prerelease") },
 		"no assets":         func(f *releaseFixture) { delete(f.release, "assets") },
 		"ambiguous":         func(f *releaseFixture) { f.release["assets"] = []any{f.asset, f.asset} },
-		"wrong ABI":         func(f *releaseFixture) { f.asset["name"] = "blanc-xkeen_1.10.0-2_mipsel-3.4.ipk" },
-		"wrong version":     func(f *releaseFixture) { f.asset["name"] = "blanc-xkeen_1.11.0-2_mips-3.4.ipk" },
-		"bad revision":      func(f *releaseFixture) { f.asset["name"] = "blanc-xkeen_1.10.0-02_mips-3.4.ipk" },
-		"zero revision":     func(f *releaseFixture) { f.asset["name"] = "blanc-xkeen_1.10.0-0_mips-3.4.ipk" },
+		"wrong ABI":         func(f *releaseFixture) { f.asset["name"] = "blanc-xkeen_" + fixtureNext + "_mipsel-3.4.ipk" },
+		"wrong version": func(f *releaseFixture) {
+			f.asset["name"] = "blanc-xkeen_" + nextFixtureRelease(fixtureFuture) + "-2_mips-3.4.ipk"
+		},
+		"bad revision":      func(f *releaseFixture) { f.asset["name"] = "blanc-xkeen_" + fixtureFuture + "-02_mips-3.4.ipk" },
+		"zero revision":     func(f *releaseFixture) { f.asset["name"] = "blanc-xkeen_" + fixtureFuture + "-0_mips-3.4.ipk" },
 		"unsafe name":       func(f *releaseFixture) { f.asset["name"] = "../" + f.name },
 		"not uploaded":      func(f *releaseFixture) { f.asset["state"] = "starter" },
 		"empty":             func(f *releaseFixture) { f.asset["size"] = 0 },
@@ -315,10 +332,10 @@ func TestReleaseRefusesRedirects(t *testing.T) {
 func TestReleaseDownloadRefusesChangedTarget(t *testing.T) {
 	for name, change := range map[string]func(*releaseFixture, *releaseOffer){
 		"bad signature":      func(f *releaseFixture, o *releaseOffer) { o.Signature[0]++ },
-		"unverified version": func(f *releaseFixture, o *releaseOffer) { o.Version = "1.11.0-1" },
+		"unverified version": func(f *releaseFixture, o *releaseOffer) { o.Version = nextFixtureRelease(fixtureFuture) + "-1" },
 		"old signed version": func(f *releaseFixture, o *releaseOffer) {
 			o.Version = "1.5.0-1"
-			o.Manifest = bytes.ReplaceAll(o.Manifest, []byte("1.10.0-2"), []byte("1.5.0-1"))
+			o.Manifest = bytes.ReplaceAll(o.Manifest, []byte(fixtureNext), []byte(o.Version))
 			o.Signature = ed25519.Sign(f.private, o.Manifest)
 		},
 		"bad arch":         func(f *releaseFixture, o *releaseOffer) { o.Arch = "../" },

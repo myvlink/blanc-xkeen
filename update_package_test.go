@@ -14,10 +14,7 @@ import (
 	"testing"
 )
 
-const (
-	fixtureABI  = "aarch64-3.10"
-	fixtureNext = "1.10.0-2"
-)
+const fixtureABI = "aarch64-3.10"
 
 type testEntry struct {
 	name string
@@ -150,7 +147,7 @@ func TestUpdatePackageRejectsWrongContents(t *testing.T) {
 		}
 	}
 	for _, pair := range [][2]string{
-		{"Package: blanc-xkeen", "Package: other"}, {"Version: 1.10.0-2", "Version: 1.10.0-1"},
+		{"Package: blanc-xkeen", "Package: other"}, {"Version: " + fixtureNext, "Version: " + fixtureFuture + "-1"},
 		{"Architecture: aarch64-3.10", "Architecture: mipsel-3.4"},
 		{"Depends: ca-bundle", "Depends: ca-bundle, other"}, {"Section: net", "Conflicts: other"},
 		{"Section: net", "Package: other"}, {"Installed-Size: ", "Installed-Size: 900"},
