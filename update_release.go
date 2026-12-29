@@ -98,6 +98,17 @@ func releaseRedirect(next *http.Request, via []*http.Request) error {
 	return nil
 }
 
+// A local write failure must not look like a failed GitHub request.
+type releaseDestination struct{ io.Writer }
+
+func (d releaseDestination) Write(p []byte) (int, error) {
+	n, err := d.Writer.Write(p)
+	if err != nil || n != len(p) {
+		return n, errReleaseSave
+	}
+	return n, nil
+}
+
 // URLs are derived from the official repository and validated release identity.
 // A transport error may contain the signed CDN query, so never return it.
 func (c releaseClient) fetch(ctx context.Context, url string, limit int64, out io.Writer) (int64, error) {
@@ -130,7 +141,10 @@ func (c releaseClient) fetch(ctx context.Context, url string, limit int64, out i
 	if resp.ContentLength > limit {
 		return 0, errReleaseInvalid
 	}
-	n, err := io.Copy(out, io.LimitReader(resp.Body, limit+1))
+	n, err := io.Copy(releaseDestination{out}, io.LimitReader(resp.Body, limit+1))
+	if err == errReleaseSave {
+		return 0, err
+	}
 	if err != nil || (resp.ContentLength >= 0 && n != resp.ContentLength) {
 		return 0, errReleaseUnavailable
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -15,7 +16,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -354,5 +357,24 @@ func TestReleaseDownloadNeverOverwrites(t *testing.T) {
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
 		t.Fatalf("existing file %q, %v", data, err)
+	}
+}
+
+type fullReleaseDisk struct{}
+
+func (fullReleaseDisk) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+func TestReleaseDownloadReadAndWriteErrors(t *testing.T) {
+	f := testRelease(t, "mips-3.4")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := f.client.fetch(ctx, fixtureBase+f.name, 1024, fullReleaseDisk{}); err != errReleaseSave {
+		t.Errorf("full disk: %v", err)
+	}
+	f.change = func(_ string, response *http.Response) {
+		response.Body = io.NopCloser(iotest.ErrReader(syscall.ENOSPC))
+	}
+	if _, err := f.client.fetch(ctx, fixtureBase+f.name, 1024, io.Discard); err != errReleaseUnavailable {
+		t.Errorf("response error: %v", err)
 	}
 }
