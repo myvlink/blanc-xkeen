@@ -268,6 +268,7 @@ func (d routerDiscovery) home(ctx context.Context) (routerProfile, []routerInter
 var (
 	errPolicyName    = errors.New("Не удалось однозначно прочитать имя политики из S05xkeen. Проверьте значение name_policy.")
 	errPolicyBinding = errors.New("Нужна одна политика XKeen с уникальной меткой и отдельными таблицами IPv4 и IPv6.")
+	errProxyMark     = errors.New("Метка политики совпадает с меткой UDP XKeen 0x111. Проверьте политики KeeneticOS.")
 	errWANBinding    = errors.New("Не удалось подтвердить единственный явный канал провайдера в политике XKeen.")
 	errWANDefault    = errors.New("Основной маршрут ведёт к другому провайдеру. Проверьте канал для прямых исключений.")
 	initialSetting   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=('[^']*'|"([^"\\]|\\.)*"|[A-Za-z0-9_./:$-]*)([ \t]+#.*)?$`)
@@ -392,6 +393,9 @@ func (d routerDiscovery) policy(ctx context.Context, p *routerProfile) error {
 	for _, item := range configFields(data) {
 		fields := configFields(item.raw)
 		m := guardMark(fields["mark"].text())
+		if m == "111" {
+			return errProxyMark
+		}
 		t4, t6 := policyTable(fields["table4"]), policyTable(fields["table6"])
 		if !numberedID(item.name, "Policy") || m == "" || marks[m] || t4 == 0 || t6 == 0 || tables4[t4] || tables6[t6] {
 			return errPolicyBinding

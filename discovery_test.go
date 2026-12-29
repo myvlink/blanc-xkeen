@@ -599,3 +599,13 @@ END
 		t.Fatal(p)
 	}
 }
+
+func TestDiscoverRefusesTPROXYMarkConflict(t *testing.T) {
+	for _, mark := range []string{"00001A2B", "1a2c"} {
+		f := testRouter(t)
+		f.policies = strings.Replace(f.policies, mark, "00000111", 1)
+		if p := f.detect(); p.PolicyError == "" || p.Mark != "" || p.Policy != "" || slices.Contains(f.reads, "ndmc") {
+			t.Fatal("a policy mark conflicts with UDP TPROXY", p)
+		}
+	}
+}
