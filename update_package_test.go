@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 )
 
 const fixtureABI = "aarch64-3.10"
@@ -355,9 +356,11 @@ func TestUpdateBackupOptionalStateAndGuardLock(t *testing.T) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
-	if err := backupPanel(root, t.TempDir(), fixtureABI); err == nil {
-		t.Fatal("snapshotted state while guard was writing")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		if err := backupPanel(root, t.TempDir(), fixtureABI); err != errUpdateBackupBusy {
+			t.Fatalf("backup while guard was writing: %v", err)
+		}
+	})
 }
 
 func TestUpdateRejectsInvalidELFLayout(t *testing.T) {

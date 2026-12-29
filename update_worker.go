@@ -273,8 +273,11 @@ func (s updateSystem) upgrade(lock *os.File, req updateRequest) error {
 	if !s.enoughSpace(o.Size + size) {
 		return errUpdateSpace
 	}
-	if os.Mkdir(staged, 0700) != nil || backupPanel(s.root, staged, s.arch) != nil {
+	if os.Mkdir(staged, 0700) != nil {
 		return errUpdateBackup
+	}
+	if err := backupPanel(s.root, staged, s.arch); err != nil {
+		return err
 	}
 	// The backup, download and opkg's temporary extraction coexist on /opt.
 	if !s.enoughSpace(o.Size + size) {

@@ -232,14 +232,20 @@ func (g *Guard) locked(fn func() error) error {
 		return errGuardState
 	}
 	defer dir.Close()
+	if lockStateDir(dir, syscall.LOCK_EX) != nil {
+		return errGuardBusy
+	}
+	return fn()
+}
+
+// A dashboard snapshot and a backup can overlap. Wait only for contention
+// and preserve the syscall error so the caller can distinguish a timeout.
+func lockStateDir(dir *os.File, mode int) error {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return fn()
-		}
+		err := syscall.Flock(int(dir.Fd()), mode|syscall.LOCK_NB)
 		if err != syscall.EWOULDBLOCK || time.Now().After(deadline) {
-			return errGuardBusy
+			return err
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

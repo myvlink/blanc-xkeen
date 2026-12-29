@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -426,6 +427,80 @@ func TestUpdateSignedTruncatedProgramNeverInstalls(t *testing.T) {
 	}
 }
 
+// A second tab reads /api/state after the update is accepted. Hold the
+// guard's real directory lock, advancing only the synctest clock.
+func (w *workerFixture) holdGuardSnapshot(hold time.Duration) context.CancelFunc {
+	g := Guard{dir: filepath.Join(w.u.system.root, "etc/blanc-xkeen")}
+	ctx, cancel := context.WithTimeout(w.t.Context(), hold)
+	go func() {
+		if err := g.locked(func() error { <-ctx.Done(); return nil }); err != nil {
+			w.t.Error(err)
+		}
+	}()
+	synctest.Wait()
+	return cancel
+}
+
+func TestUpdateWorkerWaitsForGuardSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		hold, maxWait time.Duration
+		installs      int
+	}{
+		{"uncontended", 0, 0, 1},
+		{"transient", 1250 * time.Millisecond, 1300 * time.Millisecond, 1},
+		{"timeout", 5 * time.Second, 3100 * time.Millisecond, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := testUpdater(t)
+				id := w.check()
+				w.f.requests = nil
+				backup := filepath.Join(w.dir(), "backup")
+				if err := os.MkdirAll(backup, 0700); err != nil {
+					t.Fatal(err)
+				}
+				writeConfigFile(t, filepath.Join(backup, "snapshot"), "old")
+				var result error
+				w.u.launch = func(lock *os.File, req updateRequest) error {
+					if tc.hold > 0 {
+						release := w.holdGuardSnapshot(tc.hold)
+						defer release()
+					}
+					result = w.u.system.worker(lock, req)
+					return nil
+				}
+				start := time.Now()
+				if err := w.u.Start(id, "r1"); err != nil {
+					t.Fatal(err)
+				}
+				elapsed := time.Since(start)
+				status := w.u.system.status()
+				t.Logf("after %v: installs=%d, result=%v, status=%+v", elapsed, w.installs, result, status)
+				if elapsed > tc.maxWait || w.installs != tc.installs || status.Installing ||
+					!slices.Equal(w.f.requests, []string{fixtureBase + w.f.name}) {
+					t.Fatalf("status %+v, downloads %v", status, w.f.requests)
+				}
+				if _, err := os.Stat(filepath.Join(w.dir(), "work")); !os.IsNotExist(err) {
+					t.Fatal("temporary files left behind", err)
+				}
+				if tc.installs == 0 {
+					if result != errUpdateBackupBusy || elapsed < 3*time.Second || status.Result != "failed" || status.Error != errUpdateBackupBusy.Error() {
+						t.Fatal("missing backup timeout")
+					}
+					checkConfigFile(t, filepath.Join(backup, "snapshot"), "old")
+					return
+				}
+				if result != nil || status.Result != "updated" || elapsed < tc.hold {
+					t.Fatal("expected exactly one install after the guard released the lock")
+				}
+				checkConfigFile(t, filepath.Join(backup, "state/guard.enabled"), "data-guard.enabled")
+				checkConfigFile(t, filepath.Join(backup, "state/boot.enabled"), "data-boot.enabled")
+			})
+		})
+	}
+}
+
 func TestUpdateRequiresDurableBackupBeforeInstall(t *testing.T) {
 	for _, failure := range []string{"state", "staged", "published", "source", "none"} {
 		t.Run(failure, func(t *testing.T) {
@@ -569,6 +644,12 @@ func TestUpdateLockFailureIsNotContention(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		if err := lockStateDir(f, syscall.LOCK_SH); err != syscall.EBADF || time.Since(start) != 0 {
+			t.Fatalf("backup retried or lost a lock error: %v", err)
+		}
+	})
 	for _, mode := range []int{syscall.LOCK_EX, syscall.LOCK_SH} {
 		if err := tryUpdateLock(f, mode); err != errUpdateState {
 			t.Errorf("lock mode %d, err %v", mode, err)

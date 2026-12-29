@@ -209,9 +209,11 @@ This feature is available from v1.6.0 onward. Older versions need a [one-time SS
 
 1. Sign in and find **Версия панели** (Dashboard version) below **Сеть роутера** (Router network). It shows `1.6.0-1` for v1.6.0. If measurements are running, click **Остановить** (Stop) or wait for completion. Finish other operations and check that the Home network is verified.
 2. Click **Проверить обновления** (Check for updates). Only this action asks GitHub for the latest stable release of [myvlink/blanc-xkeen](https://github.com/myvlink/blanc-xkeen/releases). There are no background checks or automatic installs. If the release is the same or older, **Установлена последняя версия.** means you are up to date.
-3. When a verified release is available, click **Установить …** (Install …) with its version number. In **Обновить панель?** (Update the dashboard?), review the current and target versions. **Отмена** (Cancel) closes the dialog without installing. Confirm with **Установить** (Install). The offer expires ten minutes after the check. Changes to dashboard data or a new check in any tab invalidate the old offer.
+3. When a verified release is available, click **Установить …** (Install …) with its version number. In **Обновить панель?** (Update the dashboard?), review the current and target versions. **Отмена** (Cancel) closes the dialog without installing. Confirm with **Установить** (Install). The offer expires ten minutes after the check.
 4. Wait for the dashboard to restart. Changes are temporarily unavailable. Keep power and storage connected and avoid running `opkg` in parallel. Closing the tab or signing out does not cancel an accepted install.
 5. Sign in with the same password. Check **Панель обновлена до …** (Dashboard updated to …) and match the running version to the chosen target. Check your previous location and click **Проверить статус** (Check status) to review both protection layers. If the outcome is unclear, [inspect it over SSH](#dashboard-update-recovery).
+
+The offer expires sooner if anyone clicks **Проверить обновления** (Check for updates) again, imports or refreshes a subscription, or starts location measurements in any tab. Changes to the active Xray outbound, the availability of its backup, network status or protection status also invalidate the offer. Changing the password ends all sessions but does not by itself invalidate the offer.
 
 ### Checks and backups
 
@@ -442,6 +444,7 @@ Check the installed version and service again. Only after confirming v1.5.0 and 
 | Expired offer | Wait for other operations to finish. Check for updates again and review both versions. |
 | GitHub unavailable or rate-limited | Check time, DNS, `ca-bundle` and HTTPS access to `api.github.com`, `github.com` and `release-assets.githubusercontent.com` from the router. For a rate limit, try again later. Keep TLS verification enabled. |
 | Signature, package or version unverified | Stop. Check `opkg list-installed blanc-xkeen`, `opkg print-architecture` and that the files belong to one stable release. Never force an unverified package. |
+| **Каталог настроек занят другой операцией.** (Settings directory busy) | The dashboard timed out waiting to back up the settings. Package installation did not start. Wait for other operations to finish, click **Проверить обновления** (Check for updates) again, review both versions and confirm the install. |
 | Storage or backup error | Check `df -h /opt`, storage health, ownership and permissions. Links, unsafe files, more than 64 directory entries or more than 16 MiB of state to copy will block the backup. Preserve private copies first. |
 | No URL or Home error | Check RCI availability, the private Home bridge, the local IPv4 address, mask and overlapping networks. The panel waits for a safe bind address. |
 | No matching architecture | Read `opkg print-architecture`. Do not infer endianness from the model name or force an incompatible IPK. |

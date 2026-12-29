@@ -16,8 +16,9 @@ import (
 const maxPanelState = 16 << 20
 
 var (
-	errUpdateBackup = errors.New("Не удалось сохранить резервную копию панели. Установка отменена.")
-	stateBackupName = regexp.MustCompile(`^04_outbounds-[0-9a-f]{64}\.bak$`)
+	errUpdateBackup     = errors.New("Не удалось сохранить резервную копию панели. Установка отменена.")
+	errUpdateBackupBusy = errors.New("Каталог настроек занят другой операцией. Установка отменена. Повторите проверку обновлений позже.")
+	stateBackupName     = regexp.MustCompile(`^04_outbounds-[0-9a-f]{64}\.bak$`)
 )
 
 // /opt is the system's Entware root. Check each directory below it in
@@ -96,7 +97,10 @@ func backupState(root, dir string) error {
 	defer state.Close()
 	// Snapshot both markers with the guard's directory lock. Release it
 	// before invoking opkg, whose postinst starts the guard again.
-	if syscall.Flock(int(state.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) != nil {
+	if err := lockStateDir(state, syscall.LOCK_SH); err != nil {
+		if err == syscall.EWOULDBLOCK {
+			return errUpdateBackupBusy
+		}
 		return errUpdateBackup
 	}
 	names, err := state.Readdirnames(65)
@@ -244,8 +248,11 @@ func writeRollbackArchive(root, dir, filename string, names []string, paddedSize
 
 func backupPanel(root, dir, abi string) error {
 	size, err := installedFiles(root, abi)
-	if err != nil || backupState(root, dir) != nil {
+	if err != nil {
 		return errUpdateBackup
+	}
+	if err := backupState(root, dir); err != nil {
+		return err
 	}
 	defer os.Remove(filepath.Join(dir, "data.tar.gz"))
 	defer os.Remove(filepath.Join(dir, "control.tar.gz"))

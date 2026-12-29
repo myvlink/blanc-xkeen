@@ -160,7 +160,7 @@ var updateErrors = map[string]error{
 	"backup": errUpdateBackup, "install": errUpdateInstall, "health": errUpdateHealth,
 	"invalid": errReleaseInvalid, "signature": errReleaseSignature, "save": errReleaseSave,
 	"download": errReleaseUnavailable, "limit": errReleaseRateLimit, "home": errHome,
-	"interrupted": errUpdateInterrupted,
+	"interrupted": errUpdateInterrupted, "backup-busy": errUpdateBackupBusy,
 }
 
 func (s updateSystem) save(target, result string, failure error) error {
