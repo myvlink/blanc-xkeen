@@ -18,6 +18,7 @@ type guardDevice struct {
 	filter, mangle, tested, route, rule                  [2]string
 	bridge, policy, wan, mark, startup, failWrite        string
 	table, earlier, primaryRule, primaryRoute, connected [2]string
+	mainRoutes                                           [2]string
 	writes                                               []string
 	commands                                             []string
 	before                                               func(command string)
@@ -30,6 +31,13 @@ func testGuardDevice(t *testing.T) *guardDevice {
 	f.script("name_policy=xkeen\ntable_id=111\ntable_mark=0x111\n")
 	d := &guardDevice{routerFixture: f, bridge: "br5", policy: "Policy7", table: [2]string{"4103", "7103"}, wan: "GigabitEthernet0/Vlan2", mark: "1a2b", startup: f.running}
 	d.g = &Guard{dir: t.TempDir(), transport: f, run: d.run, sysNet: f.d.sysNet, xkeen: f.d.xkeen}
+	d.mainRoutes = [2]string{
+		"10.13.6.0/23 dev br5 proto kernel scope link src 10.13.6.9\n" +
+			"192.0.2.11 dev ppp0 proto kernel scope link src 198.51.100.8\n" +
+			"192.168.80.0/24 dev eth3 proto kernel scope link src 192.168.80.2\n",
+		"fe80::/64 dev ra0 proto kernel metric 256 pref medium\n" +
+			"2001:db8::9 dev ezcfg0 proto kernel metric 256 linkdown pref medium\n",
+	}
 	for i := range d.filter {
 		d.filter[i] = guardBase + guardEstablished
 		d.primaryRule[i] = "99: from all fwmark 0x111 lookup 111\n"
@@ -95,6 +103,11 @@ func (d *guardDevice) run(stdin, name string, args ...string) (string, error) {
 				return d.connected[i], nil
 			}
 			return "default dev ppp2\n" + d.connected[i], nil
+		case "route show table main":
+			if d.fail == "main" {
+				return "", errors.New("secret-main")
+			}
+			return d.mainRoutes[i], nil
 		case "route show table 43111":
 			return d.route[i], nil
 		case "route show table 111":
@@ -841,6 +854,7 @@ func TestBootLegacyUltraPair(t *testing.T) {
 			d.policy, d.bridge, d.wan, d.table = "Policy0", "br0", "PPPoE0", [2]string{"4096", "4096"}
 			d.interfaces, d.policies, d.addresses = mapping.Replace(d.interfaces), mapping.Replace(d.policies), mapping.Replace(d.addresses)
 			d.running = mapping.Replace(d.running)
+			d.connected[0], d.mainRoutes[0] = mapping.Replace(d.connected[0]), mapping.Replace(d.mainRoutes[0])
 			d.startup = d.running
 			d.mangle[1] = "-A PREROUTING -j _NDM_HOTSPOT_PRERT\n"
 			d.script("#!/bin/sh\nname_policy=\"xkeen\"\n_uname_r=\"$(uname -r)\"\ntable_id=\"111\"\ntable_mark=\"0x111\"\ninject_var table_mark \"$table_mark\"\ninject_var table_id \"$table_id\"\necho \"$(( table_mark ))\"\n")
@@ -1214,6 +1228,98 @@ func TestBootEmptyXKeenTableKeepsFallback(t *testing.T) {
 		t.Fatal("removed fallback before XKeen loopback route appeared")
 	}
 	d.cli("off", 0)
+}
+
+func TestBootRejectsUnprovenPolicyRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		family      int
+		route, main string
+	}{
+		{"split defaults", 0, "0.0.0.0/1 dev ppp2 scope link metric 1000\n128.0.0.0/1 dev ppp2 scope link metric 1000", ""},
+		{"broad IPv6", 1, "2000::/3 dev ppp2 metric 256 pref medium", ""},
+		{"split copy", 0, "128.0.0.0/1 dev ppp2 scope link metric 1000", "128.0.0.0/1 dev ppp2 proto kernel scope link src 198.51.100.2"},
+		{"broad copy", 1, "2000::/3 dev ppp2 metric 256 pref medium", "2000::/3 dev ppp2 proto kernel metric 256 pref medium"},
+		{"different interface", 0, "10.13.6.0/23 dev eth3 scope link metric 1000", ""},
+		{"different prefix", 0, "10.13.6.0/24 dev br5 scope link metric 1000", ""},
+		{"foreign source", 0, "198.18.0.0/19 dev eth3 scope link metric 1000", "198.18.0.0/19 dev eth3 proto kernel scope link src 198.51.100.5"},
+		{"invalid peer source", 0, "192.0.2.33 dev ppp0 scope link metric 1000", "192.0.2.33 dev ppp0 proto kernel scope link src 0.0.0.0"},
+		{"static route", 0, "203.0.113.0/24 dev ppp0 scope link metric 1000", "203.0.113.0/24 dev ppp0 proto static scope link src 203.0.113.1"},
+		{"via", 1, "2001:db8::9 via fe80::1 dev ezcfg0 metric 256 pref medium", ""},
+		{"nonlocal", 1, "2001:db8:1::/64 dev ra0 metric 256 pref medium", ""},
+		{"throw", 0, "throw 10.13.6.0/23 dev br5 scope link metric 1000", ""},
+		{"wrong family", 1, "10.13.6.0/23 dev br5 scope link metric 1000", ""},
+		{"duplicate", 0, "10.13.6.0/23 dev br5 scope link metric 1000", ""},
+	} {
+		for _, action := range []string{"boot-on", "status"} {
+			t.Run(tc.name+"/"+action, func(t *testing.T) {
+				d := testGuardDevice(t)
+				d.cli("on", 0)
+				if action == "status" {
+					d.cli("boot-on", 0)
+				}
+				d.connected[tc.family] += tc.route + "\n"
+				d.mainRoutes[tc.family] += tc.main + "\n"
+				d.writes = nil
+				d.cli(action, 1)
+				if action == "status" {
+					d.cli("ensure", 1)
+				} else if _, err := os.Stat(d.g.bootPath()); !os.IsNotExist(err) {
+					t.Fatal("claimed unverified routes")
+				}
+				d.noWrites()
+			})
+		}
+	}
+}
+
+func TestBootSkipsMainForEmptyPolicy(t *testing.T) {
+	d := testGuardDevice(t)
+	d.connected = [2]string{}
+	d.fail = "main"
+	d.cli("on", 0)
+	d.cli("boot-on", 0)
+	d.cli("status", 0)
+	d.cli("ensure", 0)
+	for _, cmd := range d.commands {
+		if strings.HasSuffix(cmd, "route show table main") {
+			t.Fatal("read main without connected routes")
+		}
+	}
+}
+
+func TestBootVerifiesConnectedRoutesOnce(t *testing.T) {
+	d := testGuardDevice(t)
+	d.connected[0] += "198.18.0.0/19 dev eth3 scope link metric 1000\n192.0.2.1 dev ppp0 scope link metric 1000\n"
+	d.connected[1] += "2001:db8::1 dev ezcfg0 metric 256 linkdown pref medium\nfe80::/64 dev eth3 metric 256 pref medium\n"
+	d.mainRoutes[0] += "198.18.0.0/19 dev eth3 proto kernel scope link src 198.18.9.20\n192.0.2.1 dev ppp0 proto kernel scope link src 198.51.100.8\n"
+	d.mainRoutes[1] += "2001:db8::1 dev ezcfg0 proto kernel metric 256 linkdown pref medium\nfe80::/64 dev eth3 proto kernel metric 256 pref medium\n"
+	for i := range d.primaryRoute {
+		d.primaryRoute[i] += d.connected[i]
+	}
+	d.cli("on", 0)
+	d.cli("boot-on", 0)
+	d.commands, d.writes = nil, nil
+	d.cli("status", 0)
+	for i, family := range []string{"-4", "-6"} {
+		for _, table := range []string{"main", d.table[i]} {
+			if strings.Count(strings.Join(d.commands, "\n")+"\n", family+" route show table "+table+"\n") != 1 {
+				t.Fatal("missing or repeated route snapshot", d.commands)
+			}
+		}
+	}
+	d.fail = "main"
+	d.cli("status", 1)
+	d.cli("ensure", 1)
+	d.noWrites()
+	d.fail = ""
+	d.mangle[0] = "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
+	d.cli("ensure", 0)
+	d.cli("status", 0)
+	d.cli("boot-off", 0)
+	if d.route != [2]string{} || d.rule != [2]string{} {
+		t.Fatal("failed to release fallback with verified connected routes")
+	}
 }
 
 func TestBootAcceptsOnlyConnectedCopiesInPrimary(t *testing.T) {

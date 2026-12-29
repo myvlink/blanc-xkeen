@@ -138,15 +138,26 @@ func TestBootRoutes(t *testing.T) {
 				}
 				return str, nil
 			}
+			if args[4] == "43111" {
+				return "", nil
+			}
+			if args[4] == "main" {
+				return "192.168.1.0/24 dev br0 proto kernel scope link src 192.168.1.1", nil
+			}
 			if bad == "default" && args[0] == "-4" {
 				return "default dev ppp0", nil
 			}
 			if bad == "via" && args[0] == "-6" {
 				return "2000::/3 via 2001:db8::1", nil
 			}
+			if args[0] == "-6" {
+				return "", nil
+			}
 			return "192.168.1.0/24 dev br0 scope link", nil
 		}
-		if (g.checkBootRoutes(trialProfile, verifyBlocking) == nil) != (bad == "") {
+		_, v4 := g.routePlan("-4", trialProfile, true, verifyBlocking)
+		_, v6 := g.routePlan("-6", trialProfile, true, verifyBlocking)
+		if (v4 == nil && v6 == nil) != (bad == "") {
 			t.Fatalf("route case %q", bad)
 		}
 	}
@@ -259,7 +270,9 @@ func TestBootLocalRoute(t *testing.T) {
 			case "route show table 43111":
 				return route, nil
 			case "rule show":
-				return "0: from all lookup local\n99: from all fwmark 0x111 lookup 111\n" + rule, nil
+				return "0: from all lookup local\n99: from all fwmark 0x111 lookup 111\n100: from all fwmark 0xffffaaa lookup 4096\n" + rule, nil
+			case "route show table 4096":
+				return "", nil
 			case "route show table 111":
 				return "local default dev lo scope host\n", nil
 			case "route add local default dev lo table 43111 proto 199":
@@ -277,7 +290,7 @@ func TestBootLocalRoute(t *testing.T) {
 			return "", nil
 		}
 		local := func(mode string, want, repair bool) error {
-			cmds, err := g.proxyPlan(mode, "br0", 4096, want, verifyTransition)
+			cmds, err := g.routePlan(mode, trialProfile, want, verifyTransition)
 			if err != nil {
 				return err
 			}

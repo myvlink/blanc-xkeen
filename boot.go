@@ -212,57 +212,36 @@ const (
 
 // Check the exact RCI lookup per address family. Once denied, a miss must
 // terminate immediately at the matching blackhole, without a default route.
-func (g *Guard) checkBootRoutes(p routerProfile, check bootRouteCheck) error {
-	locked := check == verifyBlocking
-	target, err := strconv.ParseUint(p.Mark, 16, 32)
+func checkPolicyRules(out, mark, table string, check bootRouteCheck) error {
+	target, err := strconv.ParseUint(mark, 16, 32)
 	if err != nil || target == 0 {
 		return errBootRoute
 	}
-	for i, family := range []string{"-4", "-6"} {
-		table := strconv.FormatUint(uint64([2]uint32{p.Table4, p.Table6}[i]), 10)
-		out, err := g.run("", "/opt/sbin/ip", family, "rule", "show")
-		if err != nil {
-			return errBootRoute
-		}
-		lookup, drop := -1, -1
-		var lookupPriority uint64
-		for n, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 0 {
-				continue
-			}
-			priority, ok := rulePriority(fields[0])
-			if !ok {
-				return errBootRoute
-			}
-			if !maySelectMark(fields, target, check != verifyCleanup && (lookup < 0 || priority <= lookupPriority)) {
-				continue
-			}
-			switch {
-			case lookup < 0 && slices.Equal(fields[1:], []string{"from", "all", "fwmark", "0x" + p.Mark, "lookup", table}):
-				lookup, lookupPriority = n, priority
-			case lookup >= 0 && priority >= lookupPriority && drop < 0 && slices.Equal(fields[1:], []string{"from", "all", "fwmark", "0x" + p.Mark, "blackhole"}):
-				drop = n
-			default:
-				return errBootRoute
-			}
-		}
-		if lookup < 0 || locked && drop != lookup+1 {
-			return errBootRoute
-		}
-		if !locked {
+	lookup, drop := -1, -1
+	var lookupPriority uint64
+	for n, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
 			continue
 		}
-		routes, err := g.run("", "/opt/sbin/ip", family, "route", "show", "table", table)
-		if err != nil {
+		priority, ok := rulePriority(fields[0])
+		if !ok {
 			return errBootRoute
 		}
-		for line := range strings.SplitSeq(routes, "\n") {
-			f := strings.Fields(line)
-			if len(f) > 0 && (slices.Contains(f, "default") || slices.Contains(f, "0.0.0.0/0") || slices.Contains(f, "::/0") || slices.Contains(f, "via")) {
-				return errBootRoute
-			}
+		if !maySelectMark(fields, target, check != verifyCleanup && (lookup < 0 || priority <= lookupPriority)) {
+			continue
 		}
+		switch {
+		case lookup < 0 && slices.Equal(fields[1:], []string{"from", "all", "fwmark", "0x" + mark, "lookup", table}):
+			lookup, lookupPriority = n, priority
+		case lookup >= 0 && priority >= lookupPriority && drop < 0 && slices.Equal(fields[1:], []string{"from", "all", "fwmark", "0x" + mark, "blackhole"}):
+			drop = n
+		default:
+			return errBootRoute
+		}
+	}
+	if lookup < 0 || check == verifyBlocking && drop != lookup+1 {
+		return errBootRoute
 	}
 	return nil
 }
@@ -380,16 +359,17 @@ func (g *Guard) applyDirect(scripts [2]string, test bool) error {
 	return nil
 }
 
-// Recognize the connected route formats emitted by KeeneticOS. The
-// destination and device must also match the source policy, checked below.
+// Recognize only the connected route formats emitted by KeeneticOS.
 func connectedRoute(family string, f []string) bool {
-	if len(f) < 7 || f[1] != "dev" || !bridgeID.MatchString(f[2]) {
+	if len(f) < 5 || f[1] != "dev" || !bridgeID.MatchString(f[2]) {
 		return false
 	}
 	addr, err := netip.ParseAddr(f[0])
 	if err != nil {
 		prefix, err := netip.ParsePrefix(f[0])
-		if err != nil || prefix.Bits() == 0 || prefix != prefix.Masked() {
+		// A split default or an entire global address block cannot be
+		// a supported connected segment, even if duplicated in main.
+		if err != nil || prefix.Bits() < 8 || prefix != prefix.Masked() {
 			return false
 		}
 		addr = prefix.Addr()
@@ -398,7 +378,13 @@ func connectedRoute(family string, f []string) bool {
 		return false
 	}
 	if family == "-4" {
-		if !addr.Is4() || !slices.Equal(f[3:6], []string{"scope", "link", "metric"}) {
+		if !addr.Is4() || f[3] != "scope" || f[4] != "link" {
+			return false
+		}
+		if len(f) == 5 {
+			return true
+		}
+		if len(f) < 7 || f[5] != "metric" {
 			return false
 		}
 		_, err := strconv.ParseUint(f[6], 10, 32)
@@ -411,7 +397,7 @@ func connectedRoute(family string, f []string) bool {
 // An earlier XKeen lookup can bypass our local fallback. Besides its
 // loopback default, S05xkeen copies non-default routes from the policy.
 // Require one exact connected source per copy. Never replay route text.
-func (g *Guard) primaryProxyRoute(family string, policyTable uint32, table string) (bool, error) {
+func primaryProxyRoute(family, table string) (bool, map[string]bool, error) {
 	ready := false
 	copies := make(map[string]bool)
 	for line := range strings.SplitSeq(table, "\n") {
@@ -423,46 +409,94 @@ func (g *Guard) primaryProxyRoute(family string, policyTable uint32, table strin
 		switch key {
 		case "local default dev lo", "local default dev lo scope host", "local default dev lo metric 1024 pref medium":
 			if ready {
-				return false, errBootLocal
+				return false, nil, errBootLocal
 			}
 			ready = true
 		default:
-			if _, dup := copies[key]; dup || !connectedRoute(family, f) {
-				return false, errBootLocal
-			}
-			copies[key] = false
-		}
-	}
-	if len(copies) == 0 {
-		return ready, nil
-	}
-	if !validPolicyTable(policyTable) {
-		return false, errBootLocal
-	}
-	source, err := g.run("", "/opt/sbin/ip", family, "route", "show", "table", strconv.FormatUint(uint64(policyTable), 10))
-	if err != nil {
-		return false, errBootLocal
-	}
-	for line := range strings.SplitSeq(source, "\n") {
-		key := strings.Join(strings.Fields(line), " ")
-		if seen, ok := copies[key]; ok {
-			if seen {
-				return false, errBootLocal
+			if copies[key] || len(f) < 7 || !connectedRoute(family, f) {
+				return false, nil, errBootLocal
 			}
 			copies[key] = true
 		}
 	}
-	for _, seen := range copies {
-		if !seen {
-			return false, errBootLocal
+	return ready, copies, nil
+}
+
+// Match only directly attached kernel routes. The policy table and its
+// copies in table 111 are not independent evidence of a connected network.
+func kernelRoute(family string, f []string) bool {
+	if len(f) < 9 || f[1] != "dev" || f[3] != "proto" || f[4] != "kernel" {
+		return false
+	}
+	if family == "-4" {
+		if f[5] != "scope" || f[6] != "link" || f[7] != "src" {
+			return false
+		}
+		src, err := netip.ParseAddr(f[8])
+		if err != nil || !src.Is4() || !src.IsGlobalUnicast() && !src.IsLinkLocalUnicast() {
+			return false
+		}
+		// A PPP peer is a host route and can differ from the local address.
+		if subnet, err := netip.ParsePrefix(f[0]); err == nil && subnet.Bits() < 32 && !subnet.Contains(src) {
+			return false
+		}
+		return len(f) == 9 || len(f) == 10 && f[9] == "linkdown"
+	}
+	return family == "-6" && f[5] == "metric" && f[6] == "256" &&
+		(len(f) == 9 || len(f) == 10 && f[7] == "linkdown") && slices.Equal(f[len(f)-2:], []string{"pref", "medium"})
+}
+
+// Read the policy once per family. Each non-default entry must match the
+// same prefix or peer on the same device in main. Only a transition can
+// still have a provider default, never the verified blocked state.
+func (g *Guard) checkPolicyRoutes(family, table string, check bootRouteCheck, copies map[string]bool) error {
+	routes, err := g.run("", "/opt/sbin/ip", family, "route", "show", "table", table)
+	if err != nil {
+		return errBootRoute
+	}
+	wanted := make(map[[2]string]bool)
+	for line := range strings.SplitSeq(routes, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || check != verifyBlocking && f[0] == "default" {
+			continue
+		}
+		if !connectedRoute(family, f) {
+			return errBootRoute
+		}
+		key := [2]string{f[0], f[2]}
+		if wanted[key] {
+			return errBootRoute
+		}
+		wanted[key] = true
+		if len(copies) != 0 {
+			delete(copies, strings.Join(f, " "))
 		}
 	}
-	return ready, nil
+	if len(copies) != 0 {
+		return errBootLocal
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	main, err := g.run("", "/opt/sbin/ip", family, "route", "show", "table", "main")
+	if err != nil {
+		return errBootRoute
+	}
+	for line := range strings.SplitSeq(main, "\n") {
+		f := strings.Fields(line)
+		if kernelRoute(family, f) {
+			delete(wanted, [2]string{f[0], f[2]})
+		}
+	}
+	if len(wanted) != 0 {
+		return errBootRoute
+	}
+	return nil
 }
 
 // S05xkeen only recreates its primary table 111 when the policy has a default
 // WAN. Our lower-priority fallback is local-only, scoped to Home and 0x111.
-func (g *Guard) proxyPlan(family, bridge string, policyTable uint32, want bool, check bootRouteCheck) ([][]string, error) {
+func (g *Guard) routePlan(family string, p routerProfile, want bool, check bootRouteCheck) ([][]string, error) {
 	ip := func(args ...string) (string, error) {
 		return g.run("", "/opt/sbin/ip", append([]string{family}, args...)...)
 	}
@@ -478,6 +512,18 @@ func (g *Guard) proxyPlan(family, bridge string, policyTable uint32, want bool, 
 	if err != nil {
 		return nil, errBootLocal
 	}
+	policyTable := p.Table4
+	if family == "-6" {
+		policyTable = p.Table6
+	}
+	if !validPolicyTable(policyTable) {
+		return nil, errBootRoute
+	}
+	tableID := strconv.FormatUint(uint64(policyTable), 10)
+	if err := checkPolicyRules(rules, p.Mark, tableID, check); err != nil {
+		return nil, err
+	}
+	bridge := p.Bridge
 	found, primaryRule := false, false
 	for line := range strings.SplitSeq(rules, "\n") {
 		f := strings.Fields(line)
@@ -502,14 +548,23 @@ func (g *Guard) proxyPlan(family, bridge string, policyTable uint32, want bool, 
 		found = true
 	}
 	ready := false
+	var copies map[string]bool
 	if primaryRule {
 		primary, err := ip("route", "show", "table", "111")
 		if err != nil {
 			return nil, errBootLocal
 		}
-		ready, err = g.primaryProxyRoute(family, policyTable, primary)
+		ready, copies, err = primaryProxyRoute(family, primary)
 		if err != nil && want {
 			return nil, err
+		}
+	}
+	if want || len(copies) != 0 {
+		if err := g.checkPolicyRoutes(family, tableID, check, copies); err != nil {
+			if want {
+				return nil, err
+			}
+			ready = false
 		}
 	}
 	if want == found && want == (t != "") {
@@ -541,10 +596,14 @@ func (g *Guard) proxyPlan(family, bridge string, policyTable uint32, want bool, 
 
 // Validate ownership for both families, including the reserved local table,
 // before committing any direct/PPE or UDP rule.
-func (g *Guard) planBoot(saved guardBinding, mark string, check bootRouteCheck) (bootPlan, error) {
+func (g *Guard) planBoot(saved guardBinding, p routerProfile, enable bool, check bootRouteCheck) (bootPlan, error) {
 	var plan bootPlan
-	if mark != "" && !proxySettings(g.xkeen) {
-		return plan, errBootTPROXY
+	var mark string
+	if enable {
+		if !proxySettings(g.xkeen) {
+			return plan, errBootTPROXY
+		}
+		mark = p.Mark
 	}
 	var err error
 	plan.mangle, err = g.directPlan(saved, mark)
@@ -552,7 +611,7 @@ func (g *Guard) planBoot(saved guardBinding, mark string, check bootRouteCheck) 
 		return plan, err
 	}
 	for i, family := range []string{"-4", "-6"} {
-		plan.local[i], err = g.proxyPlan(family, saved.Bridge, [2]uint32{saved.Table4, saved.Table6}[i], mark != "", check)
+		plan.local[i], err = g.routePlan(family, p, enable, check)
 		if err != nil {
 			return plan, err
 		}
@@ -570,8 +629,8 @@ func (plan bootPlan) verify() error {
 	return nil
 }
 
-func (g *Guard) bootRuntime(saved guardBinding, mark string, repair bool, check bootRouteCheck) error {
-	plan, err := g.planBoot(saved, mark, check)
+func (g *Guard) bootRuntime(saved guardBinding, p routerProfile, enable, repair bool, check bootRouteCheck) error {
+	plan, err := g.planBoot(saved, p, enable, check)
 	if err != nil {
 		return err
 	}
@@ -591,7 +650,7 @@ func (g *Guard) bootRuntime(saved guardBinding, mark string, repair bool, check 
 			}
 		}
 	}
-	return g.bootRuntime(saved, mark, false, check)
+	return g.bootRuntime(saved, p, enable, false, check)
 }
 
 func (g *Guard) bootStatus(st *GuardStatus, owner bootBinding, err error, p routerProfile, running []string) {
@@ -604,9 +663,7 @@ func (g *Guard) bootStatus(st *GuardStatus, owner bootBinding, err error, p rout
 		case owner.Pending != "" || !g.bootLocked(p, running):
 			err = errBootSave
 		default:
-			if err = g.checkBootRoutes(p, verifyBlocking); err == nil {
-				err = g.bootRuntime(p.guardBinding(), p.Mark, false, verifyBlocking)
-			}
+			err = g.bootRuntime(p.guardBinding(), p, true, false, verifyBlocking)
 		}
 	}
 	if err != nil {
@@ -620,10 +677,7 @@ func (g *Guard) ensureLayers(saved guardBinding, p routerProfile, boot bool) err
 	if boot && saved.Mark != p.Mark {
 		// Do not rotate the filter when the new routing target or the
 		// ownership of existing direct rules cannot be established.
-		if err := g.checkBootRoutes(p, verifyBlocking); err != nil {
-			return err
-		}
-		if _, err := g.planBoot(saved, p.Mark, verifyBlocking); err != nil {
+		if _, err := g.planBoot(saved, p, true, verifyBlocking); err != nil {
 			return err
 		}
 	}
@@ -632,10 +686,7 @@ func (g *Guard) ensureLayers(saved guardBinding, p routerProfile, boot bool) err
 		return err
 	}
 	if boot {
-		if err = g.checkBootRoutes(p, verifyBlocking); err != nil {
-			return err
-		}
-		if err = g.bootRuntime(intent, p.Mark, true, verifyBlocking); err != nil {
+		if err = g.bootRuntime(intent, p, true, true, verifyBlocking); err != nil {
 			return err
 		}
 	}
@@ -699,18 +750,11 @@ func (g *Guard) setBoot(enable bool, expected *routerProfile) error {
 		if !enable && !a.locked && !b.locked {
 			routing = verifyCleanup
 		}
-		if err = g.checkBootRoutes(p, routing); err != nil {
-			return err
-		}
-		mark := ""
-		if enable {
-			mark = p.Mark
-		}
 		scope := saved
 		if saved.legacy() {
 			scope = p.guardBinding()
 		}
-		plan, err := g.planBoot(scope, mark, routing)
+		plan, err := g.planBoot(scope, p, enable, routing)
 		if err != nil {
 			return err
 		}
@@ -747,7 +791,7 @@ func (g *Guard) setBoot(enable bool, expected *routerProfile) error {
 			return errBootState
 		}
 		if enable {
-			if err = g.bootRuntime(intent, mark, true, routing); err != nil {
+			if err = g.bootRuntime(intent, p, true, true, routing); err != nil {
 				return err
 			}
 		}
@@ -781,7 +825,7 @@ func (g *Guard) setBoot(enable bool, expected *routerProfile) error {
 			return err
 		}
 		if !enable {
-			if err = g.bootRuntime(intent, "", true, routing); err != nil {
+			if err = g.bootRuntime(intent, p, false, true, routing); err != nil {
 				return err
 			}
 			if fresh := p.guardBinding(); intent != fresh {
