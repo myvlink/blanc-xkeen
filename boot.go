@@ -282,8 +282,7 @@ func (f guardFamily) legacyDirect(mark, line string) bool {
 	return false
 }
 
-func (f guardFamily) directSnapshot(table string, saved guardBinding, needHotspot bool) ([]string, error) {
-	var own []string
+func (f guardFamily) directSnapshot(table string, saved guardBinding, needHotspot bool) (own []string, misplaced bool, err error) {
 	hotspot := false
 	for line := range strings.SplitSeq(table, "\n") {
 		line = strings.TrimSpace(line)
@@ -295,19 +294,23 @@ func (f guardFamily) directSnapshot(table string, saved guardBinding, needHotspo
 		}
 		_, tail, found := strings.Cut(line, " -m connmark --mark 0x")
 		if !found {
-			return nil, errBootDirect
+			return nil, false, errBootDirect
 		}
 		raw, _, _ := strings.Cut(tail, " ")
 		mark := guardMark(raw)
 		if !saved.allows(mark) || (!slices.Contains(f.directRules(saved.Bridge, mark), line) && !(saved.Bridge == "br0" && f.legacyDirect(mark, line))) {
-			return nil, errBootDirect
+			return nil, false, errBootDirect
+		}
+		// Appending our exact rules again can repair an incorrect order.
+		if !hotspot {
+			misplaced = true
 		}
 		own = append(own, line)
 	}
 	if needHotspot && !hotspot {
-		return own, errBootDirect
+		return nil, false, errBootDirect
 	}
-	return own, nil
+	return own, misplaced, nil
 }
 
 type bootPlan struct {
@@ -322,7 +325,7 @@ func (g *Guard) directPlan(saved guardBinding, mark string) ([2]string, error) {
 		if err != nil {
 			return scripts, errBootDirect
 		}
-		existing, err := f.directSnapshot(table, saved, mark != "")
+		existing, misplaced, err := f.directSnapshot(table, saved, mark != "")
 		if err != nil {
 			return scripts, err
 		}
@@ -330,7 +333,7 @@ func (g *Guard) directPlan(saved guardBinding, mark string) ([2]string, error) {
 		if mark != "" {
 			desired = f.directRules(saved.Bridge, mark)
 		}
-		if slices.Equal(existing, desired) {
+		if !misplaced && slices.Equal(existing, desired) {
 			continue
 		}
 		lines := []string{"*mangle"}

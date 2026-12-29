@@ -1077,6 +1077,40 @@ ip -"$ip_version" route add local default dev lo table "$table_id" >/dev/null 2>
 	d.noWrites()
 }
 
+func TestBootRequiresHotspotBeforeDirect(t *testing.T) {
+	for family, hook := range []string{"_NDM_HOTSPOT_PREROUTING_MANGL", "_NDM_HOTSPOT_PRERT"} {
+		t.Run(hook, func(t *testing.T) {
+			d := testGuardDevice(t)
+			header := "-A PREROUTING -j " + hook + "\n"
+			const other = "-A PREROUTING -i br2 -j ACCEPT\n"
+			d.mangle[family] = header + other
+			d.cli("on", 0)
+			d.cli("boot-on", 0)
+			healthy := d.mangle
+			own := strings.TrimPrefix(healthy[family], header+other)
+			misordered := own + header + other
+			if family == 1 {
+				first, rest, _ := strings.Cut(own, "\n")
+				misordered = first + "\n" + header + other + rest
+			}
+			d.mangle[family] = misordered
+			d.writes = nil
+			d.cli("status", 1)
+			d.noWrites()
+			d.cli("ensure", 0)
+			d.cli("status", 0)
+			if d.mangle != healthy || !slices.Equal(d.writes, []string{guardFamilies[family].bin + "-restore --noflush"}) {
+				t.Fatal("unexpected direct repair", d.writes)
+			}
+			d.mangle[family] = misordered
+			d.cli("boot-off", 0)
+			if d.mangle[family] != header+other {
+				t.Fatal("removed unrelated rules")
+			}
+		})
+	}
+}
+
 func TestBootOffAfterHotspotRemoval(t *testing.T) {
 	for _, scenario := range []string{"empty", "own", "foreign"} {
 		t.Run(scenario, func(t *testing.T) {
