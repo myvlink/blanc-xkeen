@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -509,5 +510,48 @@ func TestOwnerBusyVerificationAndBackup(t *testing.T) {
 	}
 	if got, err := loadPanelAccess(state, false); err != nil || !matchesPassword(got.password, ownerPassphrase) {
 		t.Fatal("backup lost access")
+	}
+}
+
+func TestOwnerBusyLoginLeavesSessionsUntouched(t *testing.T) {
+	for _, scenario := range []string{"after setup", "legacy", "signed in", "full"} {
+		t.Run(scenario, func(t *testing.T) {
+			c := makePanel(t)
+			password := c.app.password
+			switch scenario {
+			case "after setup":
+				fresh, code := newOwner(t)
+				c, password = fresh, ownerPassphrase
+				c.send(c.request(setupPath, ownerRequest(setupPath, code, password)), 204)
+			case "signed in":
+				c.login()
+			case "full":
+				for range 16 {
+					(&webClient{t: t, app: c.app}).login()
+				}
+			}
+			before := maps.Clone(c.app.sessions)
+			body := map[string]string{"password": password}
+			c.app.operation.Lock()
+			w := c.send(c.request("/api/login", body), 423)
+			c.app.operation.Unlock()
+			if cookies := w.Result().Cookies(); len(cookies) != 0 || !maps.Equal(before, c.app.sessions) {
+				t.Errorf("busy login issued %d cookies, sessions before %d, after %d", len(cookies), len(before), len(c.app.sessions))
+				for _, cookie := range cookies {
+					blocked := &webClient{t: t, app: c.app, cookie: cookie}
+					blocked.send(blocked.request("/api/state", nil), 401)
+				}
+			}
+			if c.cookie != nil {
+				c.state("state", nil)
+			} else {
+				c.send(c.request("/api/state", nil), 401)
+			}
+			c.state("login", body)
+			if _, existed := before[c.cookie.Value]; existed || len(c.app.sessions) > 16 {
+				t.Fatal("successful login did not issue a fresh, bounded session")
+			}
+			c.state("state", nil)
+		})
 	}
 }

@@ -133,15 +133,28 @@ func (p *panel) authorize(w http.ResponseWriter, path, token string) bool {
 	return false
 }
 
-func (p *panel) login(w http.ResponseWriter, addr netip.Addr, password string, cookie *http.Cookie) bool {
-	if !p.checking.TryLock() {
-		fail(w, 423, "Панель проверяет данные доступа. Повторите попытку.")
+// On success the caller owns operation. Verify a login first so an expensive
+// hash never blocks dashboard access. Keep checking until the non-blocking
+// handoff to operation, preventing rotation between verification and login.
+func (p *panel) beginOperation(w http.ResponseWriter, addr netip.Addr, path string, cmd *command) bool {
+	if path == "/api/login" {
+		if !p.checking.TryLock() {
+			fail(w, 423, "Панель проверяет данные доступа. Повторите попытку.")
+			return false
+		}
+		defer p.checking.Unlock()
+		if !p.verifyOwner(w, addr, path, cmd.Password) {
+			return false
+		}
+	}
+	if !p.operation.TryLock() {
+		fail(w, 423, "Панель выполняет другую операцию. Дождитесь её завершения.")
 		return false
 	}
-	defer p.checking.Unlock()
-	if !p.verifyOwner(w, addr, "/api/login", password) {
-		return false
-	}
+	return true
+}
+
+func (p *panel) startSession(w http.ResponseWriter, cookie *http.Cookie) {
 	p.auth.Lock()
 	defer p.auth.Unlock()
 	now := time.Now()
@@ -162,7 +175,6 @@ func (p *panel) login(w http.ResponseWriter, addr netip.Addr, password string, c
 	cookie.Value = randomToken()
 	p.sessions[cookie.Value] = now.Add(12 * time.Hour)
 	http.SetCookie(w, cookie)
-	return true
 }
 
 func clearCookie(w http.ResponseWriter, cookie *http.Cookie) {
@@ -393,9 +405,6 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if path == "/api/login" && !p.login(w, peer.Addr(), cmd.Password, cookie) {
-		return
-	}
 	if path == "/api/logout" {
 		p.auth.Lock()
 		delete(p.sessions, cookie.Value)
@@ -403,13 +412,13 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		clearCookie(w, cookie)
 		return
 	}
-	if !p.operation.TryLock() {
-		fail(w, 423, "Панель выполняет другую операцию. Дождитесь её завершения.")
+	if !p.beginOperation(w, peer.Addr(), path, cmd) {
 		return
 	}
-	// Authorization can expire or be revoked while the body is arriving.
-	// Check again under the same lock that protects password changes.
-	if !p.authorize(w, path, cookie.Value) {
+	if path == "/api/login" {
+		p.startSession(w, cookie)
+	} else if !p.authorize(w, path, cookie.Value) {
+		// Authorization can expire or be revoked while the body is arriving.
 		p.operation.Unlock()
 		return
 	}
