@@ -347,6 +347,7 @@ func simpleSetting(line string) bool {
 // across lines. Never treat data in a here-document as a setting.
 func literalSetting(script, key string, variable *regexp.Regexp, fallback string) (string, error) {
 	var name string
+	assignment := key + "="
 	initial := true
 	for script != "" {
 		var line string
@@ -358,34 +359,47 @@ func literalSetting(script, key string, variable *regexp.Regexp, fallback string
 		if strings.HasSuffix(line, "\\") {
 			initial = false
 			var logical strings.Builder
+			suffixes := 0
 			// A trailing backslash in a comment does not join the next
 			// line. Check each physical line as well as the joined form.
 			for {
-				if variable.MatchString(line) {
-					return "", errPolicyName
-				}
 				part, more := strings.CutSuffix(line, "\\")
 				logical.WriteString(part)
+				if strings.Contains(line, key) {
+					if variable.MatchString(line) {
+						return "", errPolicyName
+					}
+					// Only exempt complete assignments to longer identifiers
+					// such as other_name_policy on a single physical line.
+					token := strings.TrimLeft(part, " \t")
+					start := logical.Len() - len(token)
+					separate := start == 0 || logical.String()[start-1] == ' ' || logical.String()[start-1] == '\t'
+					id, _, _ := strings.Cut(token, "=")
+					if separate && id != key && strings.HasSuffix(id, key) && simpleSetting(strings.TrimRight(token, " \t")) {
+						suffixes++
+					}
+				}
 				if !more {
 					break
 				}
 				line, script, _ = strings.Cut(script, "\n")
 			}
-			// The comment may also hide the start of a split assignment.
+			// A comment can hide the start of a split key. Any additional
+			// assignment after joining is ambiguous, even inside a word.
 			joined := logical.String()
-			if variable.MatchString(joined) || strings.Contains(joined, key+"=") {
+			if strings.Contains(joined, key) && (variable.MatchString(joined) || strings.Count(joined, assignment) > suffixes) {
 				return "", errPolicyName
 			}
 			continue
 		}
 		line = strings.TrimRight(line, " \t")
-		if !variable.MatchString(line) {
+		if !strings.Contains(line, key) || !variable.MatchString(line) {
 			// A stock S05xkeen has this exact assignment before its UDP
 			// settings. Treat it as opaque text, never execute it.
 			initial = initial && (simpleSetting(line) || key != "name_policy" && line == `_uname_r="$(uname -r)"`)
 			continue
 		}
-		value, ok := strings.CutPrefix(line, key+"=")
+		value, ok := strings.CutPrefix(line, assignment)
 		if !initial || !ok || name != "" {
 			return "", errPolicyName
 		}
