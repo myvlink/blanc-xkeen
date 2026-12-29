@@ -58,6 +58,9 @@ func (d *guardDevice) run(stdin, name string, args ...string) (string, error) {
 	case "/opt/sbin/ip -o -4 addr show", "/bin/ndmc -c show running-config":
 		return d.routerFixture.run(stdin, name, args...)
 	case "/bin/ndmc -c more startup-config":
+		if d.fail == "startup" {
+			return "", errors.New("secret-read-error")
+		}
 		return d.startup, nil
 	case "/bin/ndmc -c ip policy " + d.policy + " no permit global " + d.wan:
 		if err := write(); err != nil {
@@ -771,6 +774,60 @@ func TestBootExternalPermissionChangeNeedsAttention(t *testing.T) {
 				}
 			} else if d.startup != fixtureRunning || d.running != fixtureRunning {
 				t.Fatal("not restored by explicit boot-on")
+			}
+		})
+	}
+}
+
+func TestGuardRestoresOnlyFilterOnBootFailure(t *testing.T) {
+	for _, scenario := range []string{"permitted", "running only", "startup only", "startup unavailable", "different mark", "different startup", "damaged owner"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			permit := d.running
+			d.cli("boot-on", 0)
+			want := d.filter
+			d.filter = [2]string{guardBase, guardBase}
+			d.mangle[0] = "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
+			d.rule[1], d.route[1] = "", ""
+			d.running = permit
+			restore := true
+			switch scenario {
+			case "permitted":
+				d.startup = permit
+			case "startup only":
+				d.running, d.startup = d.startup, permit
+			case "startup unavailable":
+				d.running, d.fail = d.startup, "startup"
+			case "different mark":
+				d.policies = strings.Replace(d.policies, "00001A2B", "ba31", 1)
+				restore = false
+			case "different startup":
+				d.startup = strings.Replace(d.startup, d.wan, "PPPoE2", 1)
+				restore = false
+			case "damaged owner":
+				writeConfigFile(t, d.g.bootPath(), "broken\n")
+				restore = false
+			}
+			guard, boot := d.marker("guard.enabled"), d.marker("boot.enabled")
+			mangle, rule, route := d.mangle, d.rule, d.route
+			d.writes = nil
+			d.cli("ensure", 1)
+			if !restore {
+				d.noWrites()
+			} else if d.filter != want {
+				t.Fatal("failed to restore both original filters", d.writes)
+			}
+			if st := d.g.Status(); st.Active != restore || st.BootActive || st.BootError == "" {
+				t.Fatal("incorrect recovery status", st)
+			}
+			if guard != d.marker("guard.enabled") || boot != d.marker("boot.enabled") || mangle != d.mangle || rule != d.rule || route != d.route {
+				t.Fatal("modified boot rules or saved intent")
+			}
+			for _, cmd := range d.writes {
+				if !strings.HasPrefix(cmd, "/opt/sbin/ipset ") && !strings.HasSuffix(cmd, "tables-restore --noflush") {
+					t.Fatal("unexpected boot change", cmd)
+				}
 			}
 		})
 	}

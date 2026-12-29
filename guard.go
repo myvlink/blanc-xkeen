@@ -625,16 +625,22 @@ func (g *Guard) set(enabled, ensure bool, expected *routerProfile) error {
 					return errBootBinding
 				}
 			}
+			var bootErr error
+			if lookup != nil || owner.Pending != "" {
+				bootErr = errBootBinding
+			}
 			if lookup == nil {
 				a, b, e := g.configs(p, lines)
-				if e != nil {
+				switch {
+				case e == errBootState:
+					bootErr = e
+				case e != nil:
 					return e
-				}
-				if owner.Pending == "" && (!a.locked || !b.locked) {
-					return errBootSave
+				case owner.Pending == "" && (!a.locked || !b.locked):
+					bootErr = errBootSave
 				}
 			}
-			if lookup != nil || owner.Pending != "" {
+			if bootErr != nil {
 				// Preserve the filter on provider trouble. No mark rotation,
 				// native permission change or direct rules without full proof.
 				if ensure && saved.allows(p.Mark) && !saved.legacy() {
@@ -642,7 +648,7 @@ func (g *Guard) set(enabled, ensure bool, expected *routerProfile) error {
 						return e
 					}
 				}
-				return errBootBinding
+				return bootErr
 			}
 		}
 		return g.ensureLayers(saved, p, boot)

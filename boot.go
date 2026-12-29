@@ -54,7 +54,8 @@ func (g *Guard) configs(p routerProfile, running []string) (bootConfig, bootConf
 	}
 	s, err := g.ndm("more startup-config")
 	if err != nil {
-		return a, bootConfig{}, err
+		// Unavailable startup data is distinct from a conflicting provider.
+		return a, bootConfig{}, errBootState
 	}
 	b, err := parseBootConfig(policyLines(s), p)
 	return a, b, err
