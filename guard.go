@@ -620,7 +620,7 @@ func (g *Guard) set(enabled, ensure bool, expected *routerProfile) error {
 			if lookup != nil || owner.Pending != "" {
 				// Preserve the filter on provider trouble. No mark rotation,
 				// native permission change or direct rules without full proof.
-				if ensure && saved.Mark == p.Mark && !saved.legacy() {
+				if ensure && saved.allows(p.Mark) && !saved.legacy() {
 					if _, e = g.reconcile(saved, p); e != nil {
 						return e
 					}

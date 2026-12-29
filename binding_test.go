@@ -648,6 +648,29 @@ func TestBootRotatesOnlyAfterVerifiedDirectCleanup(t *testing.T) {
 			}
 			d.cli("status", 1)
 			d.failWrite = ""
+			if action == "boot-off" {
+				if d.running != d.startup || !strings.Contains(d.running, "    permit global "+d.wan) {
+					t.Fatal("expected confirmed open WAN before failed cleanup")
+				}
+				guard, boot := d.marker("guard.enabled"), d.marker("boot.enabled")
+				mangle, route, rule := d.mangle, d.route, d.rule
+				d.filter = [2]string{guardBase + guardEstablished, guardBase + guardEstablished}
+				d.writes = nil
+				d.cli("ensure", 1)
+				for _, filter := range d.filter {
+					if !strings.Contains(filter, "-i br5 -m connmark --mark 0xacbe -j BLANC_GUARD") {
+						t.Fatal("failed boot-off left the new mark unprotected")
+					}
+				}
+				if guard != d.marker("guard.enabled") || boot != d.marker("boot.enabled") || mangle != d.mangle || route != d.route || rule != d.rule {
+					t.Fatal("ensure finalized an interrupted cleanup")
+				}
+				for _, cmd := range d.writes {
+					if strings.HasPrefix(cmd, "/bin/ndmc ") {
+						t.Fatal("changed permission while recovering", cmd)
+					}
+				}
+			}
 			d.cli(action, 0)
 			d.cli("status", 0)
 			for i := range d.filter {
@@ -978,4 +1001,45 @@ ip -"$ip_version" route add local default dev lo table "$table_id" >/dev/null 2>
 	d.cli("status", 0)
 	d.cli("ensure", 0)
 	d.noWrites()
+}
+
+func TestBootOffAfterHotspotRemoval(t *testing.T) {
+	for _, scenario := range []string{"empty", "own", "foreign"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			permit := d.running
+			d.cli("boot-on", 0)
+			d.writes = nil
+			for i, mangle := range d.mangle {
+				_, d.mangle[i], _ = strings.Cut(mangle, "\n")
+			}
+			if scenario == "empty" {
+				d.mangle = [2]string{}
+			}
+			if scenario == "foreign" {
+				d.mangle[1] += "-A PREROUTING -m comment --comment BLANC_DIRECT -j ACCEPT\n"
+			}
+			d.cli("status", 1)
+			d.cli("ensure", 1)
+			d.cli("boot-on", 1)
+			d.noWrites()
+			d.running, d.startup = permit, permit
+			if scenario == "foreign" {
+				d.cli("boot-off", 1)
+				d.noWrites()
+				return
+			}
+			d.cli("boot-off", 0)
+			if d.mangle != [2]string{} || d.running != permit || d.startup != permit {
+				t.Fatal("incomplete recovery")
+			}
+			for _, cmd := range d.writes {
+				if strings.HasPrefix(cmd, "/bin/ndmc ") {
+					t.Fatal("unnecessary permission change", cmd)
+				}
+			}
+			d.cli("off", 0)
+		})
+	}
 }

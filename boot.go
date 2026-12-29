@@ -246,7 +246,7 @@ func (f guardFamily) legacyDirect(mark, line string) bool {
 	return false
 }
 
-func (f guardFamily) directSnapshot(table string, saved guardBinding) ([]string, error) {
+func (f guardFamily) directSnapshot(table string, saved guardBinding, needHotspot bool) ([]string, error) {
 	var own []string
 	hotspot := false
 	for line := range strings.SplitSeq(table, "\n") {
@@ -268,7 +268,7 @@ func (f guardFamily) directSnapshot(table string, saved guardBinding) ([]string,
 		}
 		own = append(own, line)
 	}
-	if !hotspot {
+	if needHotspot && !hotspot {
 		return own, errBootDirect
 	}
 	return own, nil
@@ -286,7 +286,7 @@ func (g *Guard) directPlan(saved guardBinding, mark string) ([2]string, error) {
 		if err != nil {
 			return scripts, errBootDirect
 		}
-		existing, err := f.directSnapshot(table, saved)
+		existing, err := f.directSnapshot(table, saved, mark != "")
 		if err != nil {
 			return scripts, err
 		}

@@ -323,17 +323,17 @@ func TestDirectFastNAT(t *testing.T) {
 			}
 		}
 		header := "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
-		if old, e := f.directSnapshot(header+strings.Join(rules[:4], "\n"), trialProfile.guardBinding()); e != nil || len(old) != 4 {
+		if old, e := f.directSnapshot(header+strings.Join(rules[:4], "\n"), trialProfile.guardBinding(), true); e != nil || len(old) != 4 {
 			t.Fatal("cannot upgrade existing rules")
 		}
 		legacy := "-A POSTROUTING -m connmark --mark 0xffffaaa -m mark --mark 0x0 -m conntrack --ctdir ORIGINAL -m set --match-set user_exclude" + f.suffix + " dst -m comment --comment BLANC_DIRECT_CT -j CONNMARK --set-xmark 0x0/0xffffffff"
-		if old, e := f.directSnapshot(header+legacy, trialProfile.guardBinding()); e != nil || len(old) != 1 {
+		if old, e := f.directSnapshot(header+legacy, trialProfile.guardBinding(), true); e != nil || len(old) != 1 {
 			t.Fatal("lost 1.4.1 upgrade path")
 		}
-		if _, e := f.directSnapshot(header+strings.Replace(legacy, "--ctdir ORIGINAL", "--ctdir REPLY", 1), trialProfile.guardBinding()); e == nil {
+		if _, e := f.directSnapshot(header+strings.Replace(legacy, "--ctdir ORIGINAL", "--ctdir REPLY", 1), trialProfile.guardBinding(), true); e == nil {
 			t.Fatal("incorrectly accepted altered legacy rule")
 		}
-		if _, e := f.directSnapshot(header+strings.Replace(rules[4], "--ctdir ORIGINAL", "--ctdir REPLY", 1), trialProfile.guardBinding()); e == nil {
+		if _, e := f.directSnapshot(header+strings.Replace(rules[4], "--ctdir ORIGINAL", "--ctdir REPLY", 1), trialProfile.guardBinding(), true); e == nil {
 			t.Fatal("foreign PPE rule accepted")
 		}
 	}
