@@ -1,6 +1,8 @@
 #!/bin/sh
 [ "$IPKG_NO_SCRIPT" = 1 ] && exit 0
 case "$IPKG_INSTROOT" in ""|/) ;; *) exit 0 ;; esac
+# Блокировка обновления остаётся у opkg до выхода. Не передаём её службам.
+exec 3>&-
 /opt/etc/init.d/S96blanc-xkeen start || exit $?
 if ! /opt/sbin/blanc-xkeen detect; then
     echo 'Домашняя сеть пока не подтверждена. Панель повторит проверку при запуске.' >&2

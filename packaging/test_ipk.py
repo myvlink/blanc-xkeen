@@ -404,6 +404,17 @@ sleep() {
         self.assertEqual((self.root / "signals").read_text().splitlines(), ["-TERM 42"])
         self.assertFalse(self.pidfile.exists())
 
+    def test_postinst_closes_update_lock_before_start(self):
+        for script in (self.init, self.binary):
+            self.write(script, """#!/bin/sh
+(echo inherited >&3) 2>/dev/null
+echo "$1" >> "$TEST_ROOT/started"
+""")
+        subprocess.run(["/bin/sh", "-c", 'exec 3>"$TEST_ROOT/lock"; exec "$TEST_ROOT/postinst" configure'],
+                       env={"TEST_ROOT": str(self.root), "PATH": "/usr/bin:/bin"}, check=True)
+        self.assertEqual((self.root / "started").read_text().splitlines(), ["start", "detect"])
+        self.assertEqual((self.root / "lock").read_bytes(), b"")
+
     def test_postinst_displays_detected_panel_without_exposing_access_data(self):
         postinst = self.root / "postinst"
         result = self.invoke("configure", script=postinst)

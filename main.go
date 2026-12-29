@@ -241,6 +241,9 @@ func (d routerDiscovery) detectCommand(args []string, out, stderr io.Writer) int
 
 func main() {
 	if len(os.Args) > 1 {
+		if len(os.Args) == 2 && os.Args[1] == "update-worker" {
+			os.Exit(updateWorkerCommand())
+		}
 		if os.Args[1] == "guard" {
 			os.Exit(guardCommand(os.Args[2:]))
 		}
