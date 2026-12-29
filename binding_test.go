@@ -936,7 +936,13 @@ func TestGuardDoesNotReuseOldMarkAfterConfirmedRotation(t *testing.T) {
 }
 
 func TestBootUntrustedProxySettings(t *testing.T) {
-	for _, change := range []string{"unset table_id", "read table_mark", "table_\\\nmark=0x222", "if true; then table_id=222; fi", "table_mark=0x222"} {
+	for _, change := range []string{
+		"unset table_id", "read table_mark", "read -r other table_mark",
+		"IFS= read -r table_mark", "IFS=' ' read table_id", "local table_id",
+		"if true; then local table_mark; fi", "echo ok && unset table_id",
+		`typeset "table_mark"`, "declare -i table_id", "command read -r table_mark",
+		"table_\\\nmark=0x222", "if true; then table_id=222; fi", "table_mark=0x222",
+	} {
 		t.Run(change, func(t *testing.T) {
 			d := testGuardDevice(t)
 			d.script("name_policy=xkeen\ntable_id=111\ntable_mark=0x111\n" + change + "\n")
@@ -957,4 +963,19 @@ func TestBootRejectsMaskedOrDuplicateProxyRules(t *testing.T) {
 		d.cli("boot-on", 1)
 		d.noWrites()
 	}
+}
+
+func TestBootStatusRecognizesXKeenLocalRoute(t *testing.T) {
+	d := testGuardDevice(t)
+	d.cli("on", 0)
+	d.cli("boot-on", 0)
+	d.writes = nil
+	d.script(`name_policy="xkeen"
+table_id="111"
+table_mark="0x111"
+ip -"$ip_version" route add local default dev lo table "$table_id" >/dev/null 2>&1 || true
+`)
+	d.cli("status", 0)
+	d.cli("ensure", 0)
+	d.noWrites()
 }

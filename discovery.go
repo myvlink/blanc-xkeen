@@ -311,7 +311,14 @@ func xkeenPolicyName(path string) (string, error) {
 // Disallow reassignment and commands that replace a setting, while
 // accepting ordinary reads and XKeen's inject_var table_mark "$table_mark".
 func proxyVariable(key string) *regexp.Regexp {
-	return regexp.MustCompile(`(^|[^[:alnum:]_])` + key + `[ \t]*[+:?]?=|\b(unset|read|local|typeset|declare)[ \t]+[^;|&]*\b` + key + `\b`)
+	// Match declarations in command position and only literal variable
+	// names. In ip route add local ... table "$table_id", local is a
+	// route type and the argument is a read of the existing setting.
+	const command = `(^|[;|&(){}!]|\b(if|then|elif|else|while|until|do|command|builtin)\b)[ \t]*`
+	const environment = `([A-Za-z_][A-Za-z0-9_]*=[^;|&]*[ \t]+)?`
+	const declaration = `(unset|read|local|typeset|declare)[ \t]+([^;|&]*[ \t]+)?`
+	assignment := `(^|[^[:alnum:]_])` + key + `[ \t]*[+:?]?=`
+	return regexp.MustCompile(assignment + "|" + command + environment + declaration + `['"]?` + key + `['"]?([ \t;|&()<>]|$)`)
 }
 
 var (
