@@ -43,7 +43,7 @@ func newConfigManager(guard *Guard) *ConfigManager {
 	return &ConfigManager{
 		Guard:    guard,
 		Dir:      "/opt/etc/xray/configs",
-		StateDir: "/opt/etc/blanc-xkeen",
+		StateDir: guard.dir,
 		Test: func(dir string) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()

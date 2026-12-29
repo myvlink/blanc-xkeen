@@ -180,9 +180,8 @@ func (d routerDiscovery) listenHome(ctx context.Context, listen func(string, str
 	}
 }
 
-func run(ctx context.Context) error {
-	guard := newGuard()
-	listener, profile, err := guard.discovery().listenHome(ctx, net.Listen, 3*time.Second)
+func run(ctx context.Context, guard *Guard, listen func(string, string) (net.Listener, error)) error {
+	listener, profile, err := guard.discovery().listenHome(ctx, listen, 3*time.Second)
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -190,6 +189,9 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer listener.Close()
+	// Home can appear after all early S04 retries. Recover only saved intent
+	// and keep the dashboard available for diagnostics if recovery fails.
+	_ = guard.Ensure()
 	app, err := newPanel(newConfigManager(guard), profile)
 	if err != nil {
 		return err
@@ -246,7 +248,7 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if run(ctx) != nil {
+	if run(ctx, newGuard(), net.Listen) != nil {
 		log.Fatal("Не удалось запустить или завершить работу панели BlancVPN")
 	}
 }

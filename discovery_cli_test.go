@@ -142,6 +142,76 @@ func TestPanelTLSAddressChangeKeepsKeyAndAccess(t *testing.T) {
 	}
 }
 
+func TestDaemonRestoresGuardWhenHomeArrives(t *testing.T) {
+	for _, scenario := range []string{"first install", "healthy", "late", "late boot", "conflict", "damaged"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			if scenario != "first install" {
+				d.cli("on", 0)
+			}
+			if scenario == "late boot" {
+				d.cli("boot-on", 0)
+			}
+			wantFilter, wantDirect := d.filter, d.mangle
+			d.writes = nil
+			if scenario != "healthy" && scenario != "first install" {
+				d.filter = [2]string{guardBase, guardBase}
+				addresses := d.addresses
+				d.addresses, d.interfaceCode, d.policyCode = "", 503, 503
+				for range 4 {
+					d.cli("ensure", 1)
+				}
+				d.noWrites()
+				d.addresses, d.interfaceCode, d.policyCode = addresses, 200, 200
+			}
+			switch scenario {
+			case "late boot":
+				d.mangle[0] = "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
+			case "conflict":
+				d.policies = strings.Replace(d.policies, "Policy7", "Policy8", 1)
+			case "damaged":
+				writeConfigFile(t, d.g.path(), "invalid\n")
+			}
+			d.reads = nil
+			listen := func(network, addr string) (net.Listener, error) {
+				if addr != "10.13.6.9:9443" || len(d.writes) != 0 {
+					t.Fatal("repaired before binding Home", d.writes)
+				}
+				// Stop on the first Accept, after startup and TLS preparation.
+				l, err := net.Listen(network, "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return l, l.Close()
+			}
+			if err := run(t.Context(), d.g, listen); !errors.Is(err, net.ErrClosed) {
+				t.Fatal("did not reach the dashboard listener", err)
+			}
+			if scenario == "conflict" && strings.Count(strings.Join(d.reads, ","), "policy") != 1 {
+				t.Fatal("expected one recovery attempt on mismatch", d.reads)
+			}
+			switch scenario {
+			case "late", "late boot":
+				if d.filter != wantFilter || d.mangle != wantDirect {
+					t.Fatal("failed to restore previous protection", d.writes)
+				}
+				for _, cmd := range d.writes {
+					if strings.HasPrefix(cmd, "/bin/ndmc ") {
+						t.Fatal("automatic native write", cmd)
+					}
+				}
+			default:
+				d.noWrites()
+				if scenario == "first install" {
+					if _, err := os.Stat(d.g.path()); !os.IsNotExist(err) {
+						t.Fatal("activated protection on first install")
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestListenHomeRetriesDiscoveryBeforeBinding(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
