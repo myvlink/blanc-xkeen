@@ -51,6 +51,7 @@ type panel struct {
 	lan                    netip.Prefix
 	home                   routerProfile
 	config                 *ConfigManager
+	updates                panelUpdates
 	fetch                  func(context.Context, string) ([]Location, error)
 	measure                func(context.Context, []Location, func(ProbeResult)) error
 
@@ -86,7 +87,7 @@ func newPanel(config *ConfigManager, profile routerProfile) (*panel, error) {
 	app := &panel{
 		host: host, origin: "https://" + host, password: password,
 		lan: lan, home: profile,
-		config: config, fetch: fetchFeed, measure: runProbes,
+		config: config, fetch: fetchFeed, measure: runProbes, updates: newPanelUpdater(profile),
 		sessions: make(map[string]time.Time), failed: make(map[netip.Addr]failures),
 		generation: randomToken(), locations: []Location{},
 	}
@@ -169,17 +170,29 @@ func readCommand(w http.ResponseWriter, r *http.Request) *command {
 	body := http.MaxBytesReader(w, r.Body, limit)
 	var cmd *command
 	var err error
-	if r.URL.Path == "/api/guard" || r.URL.Path == "/api/boot" {
-		// Only a decision and its opaque revision travel from the client.
-		// Reject duplicate keys, including a second enabled or confirm.
+	var required []string
+	switch r.URL.Path {
+	case "/api/guard", "/api/boot":
+		required = []string{"revision", "enabled", "confirm"}
+	case "/api/update/check":
+		required = []string{"revision"}
+	case "/api/update/install":
+		required = []string{"revision", "id", "confirm"}
+	}
+	if required != nil {
+		// Require exact names and reject duplicate keys, including confirm.
 		var raw []byte
 		raw, err = io.ReadAll(body)
 		if err == nil {
 			fields := configFields(raw)
-			if len(fields) == 3 && fields["revision"].name == "revision" &&
-				fields["enabled"].name == "enabled" && fields["confirm"].name == "confirm" &&
-				json.Unmarshal(raw, &cmd) == nil {
-				return cmd
+			valid := len(fields) == len(required)
+			for _, key := range required {
+				valid = valid && fields[key].name == key
+			}
+			if valid && json.Unmarshal(raw, &cmd) == nil && cmd.Revision != "" {
+				if r.URL.Path != "/api/update/install" || cmd.ID != "" && cmd.Confirm {
+					return cmd
+				}
 			}
 		}
 	} else {
@@ -194,7 +207,11 @@ func readCommand(w http.ResponseWriter, r *http.Request) *command {
 	}
 	var large *http.MaxBytesError
 	if errors.As(err, &large) || cmd != nil && len(cmd.Source) > maxFeedBytes {
-		fail(w, 413, "Слишком много данных. Максимальный размер подписки — 2 МиБ.")
+		if r.URL.Path == "/api/import" {
+			fail(w, 413, "Слишком много данных. Максимальный размер подписки — 2 МиБ.")
+		} else {
+			fail(w, 413, "Слишком большой запрос.")
+		}
 	} else {
 		fail(w, 400, "Проверьте формат запроса.")
 	}
@@ -239,7 +256,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Write(data)
 		}
 		return
-	case "/api/state":
+	case "/api/state", "/api/update":
 		if r.Method != http.MethodGet {
 			fail(w, 405, "Нужен запрос GET.")
 			return
@@ -249,7 +266,8 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 405, "Нужен запрос GET или POST.")
 			return
 		}
-	case "/api/login", "/api/logout", "/api/guard", "/api/boot", "/api/import", "/api/refresh", "/api/apply", "/api/restore", "/api/probe/stop":
+	case "/api/login", "/api/logout", "/api/guard", "/api/boot", "/api/import", "/api/refresh", "/api/apply", "/api/restore", "/api/probe/stop",
+		"/api/update/check", "/api/update/install":
 		if r.Method != http.MethodPost {
 			fail(w, 405, "Нужен запрос POST.")
 			return
@@ -265,6 +283,10 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if path != "/api/login" && !p.authorized(cookie.Value) {
 		fail(w, 401, "Войдите в панель заново.")
+		return
+	}
+	if strings.HasPrefix(path, "/api/update") && r.URL.RawQuery != "" {
+		fail(w, 400, "Проверьте формат запроса.")
 		return
 	}
 	var cmd *command
@@ -291,8 +313,13 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 423, "Панель выполняет другую операцию. Дождитесь её завершения.")
 		return
 	}
-	if path == "/api/probe" && r.Method == http.MethodGet {
-		snapshot := p.probeSnapshot()
+	if path == "/api/update" || path == "/api/probe" && r.Method == http.MethodGet {
+		var snapshot any
+		if path == "/api/update" {
+			snapshot = p.updates.State("")
+		} else {
+			snapshot = p.probeSnapshot()
+		}
 		p.operation.Unlock()
 		h.Set("Content-Type", "application/json; charset=utf-8")
 		json.NewEncoder(w).Encode(snapshot)
@@ -305,6 +332,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(state)
 }
 
@@ -413,7 +441,28 @@ func (view dashboard) changeFailure(err, fallback error) (dashboard, int, error)
 	return view, 422, fallback
 }
 
+func (view dashboard) updateFailure(err error) (dashboard, int, error) {
+	switch err {
+	case errUpdateOffer:
+		return view, 409, err
+	case errUpdateBusy:
+		return view, 423, err
+	case errReleaseRateLimit:
+		return view, 429, err
+	case errReleaseUnavailable:
+		return view, 502, err
+	case errReleaseInvalid, errReleaseSignature, errUpdateLocal:
+		return view, 422, err
+	case errUpdateState, errUpdateLaunch, errReleaseSave:
+		return view, 503, err
+	}
+	return view, 503, errors.New("Не удалось выполнить обновление панели. Повторите проверку.")
+}
+
 func (p *panel) handle(ctx context.Context, action string, cmd *command) (dashboard, int, error) {
+	if action != "state" && action != "login" && p.updates.Busy() {
+		return dashboard{}, 423, errUpdateBusy
+	}
 	view := p.view()
 	if action == "state" || action == "login" {
 		return view, 200, nil
@@ -437,6 +486,23 @@ func (p *panel) handle(ctx context.Context, action string, cmd *command) (dashbo
 		return view, 422, errors.New(view.HomeError)
 	}
 	switch action {
+	case "update/check", "update/install":
+		if p.closing {
+			return view, 503, errors.New("Панель завершает работу.")
+		}
+		status := 200
+		var err error
+		if action == "update/check" {
+			err = p.updates.Check(ctx, view.Revision)
+		} else {
+			status = 202
+			err = p.updates.Start(cmd.ID, view.Revision)
+		}
+		if err != nil {
+			return view.updateFailure(err)
+		}
+		view.Update = p.updates.State(view.Revision)
+		return view, status, nil
 	case "boot":
 		if cmd.Enabled == nil || !cmd.Confirm {
 			return view, 400, errors.New("Подтвердите изменение политики KeeneticOS.")

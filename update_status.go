@@ -70,6 +70,11 @@ func (u *panelUpdater) Check(ctx context.Context, revision string) error {
 }
 
 func (u *panelUpdater) State(revision string) updateState {
+	// A full snapshot can invalidate a confirmation even if an external
+	// change is later reversed. Progress polls carry no dashboard revision.
+	if revision != "" && revision != u.revision {
+		u.offer, u.expires = nil, time.Time{}
+	}
 	s := u.system.status()
 	// A manual rollback can leave a valid success record for a different build.
 	if s.Result == "updated" && s.Target != packageVersion {

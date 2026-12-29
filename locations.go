@@ -31,6 +31,7 @@ type dashboard struct {
 	BootMismatch      bool        `json:"bootMismatch"`
 	ParametersChanged bool        `json:"parametersChanged,omitempty"`
 	Probe             probeStatus `json:"probe"`
+	Update            updateState `json:"update"`
 	Active            []string    `json:"active"`
 	Unchanged         bool        `json:"unchanged,omitempty"`
 	Revision          string      `json:"revision"`
@@ -238,6 +239,7 @@ func (p *panel) view() dashboard {
 	// Include the exact network target as well as the firewall and outbound.
 	snapshot, _ := json.Marshal(state.protectionSnapshot)
 	state.Revision = fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%t:%t:%s:%s", p.generation, state.Backup, state.BootMismatch, snapshot, live)))
+	state.Update = p.updates.State(state.Revision)
 	if current := endpoint(live); current != "" {
 		for _, loc := range p.locations {
 			if loc.Reason == "" && endpoint(loc.Outbound) == current {

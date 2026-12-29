@@ -45,6 +45,7 @@ func makePanel(t *testing.T) *webClient {
 	if err != nil {
 		t.Fatal(err)
 	}
+	app.updates = &previewUpdates{app: app}
 	return &webClient{t: t, app: app}
 }
 
@@ -95,6 +96,7 @@ type clientState struct {
 	Guard                           *GuardStatus
 	ParametersChanged               bool
 	Probe                           clientProbe
+	Update                          updateState
 	Active                          []string
 	Unchanged                       bool
 	Revision, Current               string

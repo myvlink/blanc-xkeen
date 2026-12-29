@@ -248,8 +248,55 @@ func TestPanelProbeShutdown(t *testing.T) {
 	}
 }
 
+const previewVersion = "1.6.1-1"
+
+// The preview has no release client, package manager or persistent changes.
+type previewUpdates struct {
+	app            *panel
+	id, revision   string
+	expires, ready time.Time
+}
+
+func (u *previewUpdates) Check(_ context.Context, revision string) error {
+	u.id, u.revision, u.expires = randomToken(), revision, time.Now().Add(10*time.Minute)
+	return nil
+}
+
+func (u *previewUpdates) Busy() bool { return time.Now().Before(u.ready) }
+
+func (u *previewUpdates) State(revision string) updateState {
+	s := updateState{Installed: packageVersion}
+	if u.Busy() {
+		s.Installing, s.Target = true, previewVersion
+		return s
+	}
+	if !u.ready.IsZero() {
+		s.Installed, s.Target, s.Result = previewVersion, previewVersion, "updated"
+	}
+	if revision != "" && revision == u.revision && time.Now().Before(u.expires) {
+		s.Checked, s.Target, s.Result = true, "", ""
+		if u.ready.IsZero() {
+			s.Available, s.ID = previewVersion, u.id
+		}
+	}
+	return s
+}
+
+func (u *previewUpdates) Start(id, revision string) error {
+	if id == "" || id != u.State(revision).ID {
+		return errUpdateOffer
+	}
+	u.expires, u.ready = time.Time{}, time.Now().Add(4*time.Second)
+	// The actual service loses all sessions when its process restarts.
+	u.app.auth.Lock()
+	clear(u.app.sessions)
+	u.app.auth.Unlock()
+	return nil
+}
+
 // Keep the preview completely offline, including subscription refreshes.
 func previewProbes(t *testing.T, app *panel) {
+	app.updates = &previewUpdates{app: app}
 	g := app.config.Guard.(*simulatedGuard)
 	g.profile.Address, g.profile.Prefix, g.profile.Bridge = "10.13.6.9", 23, "br3"
 	g.profile.URL = "https://" + g.profile.host()
