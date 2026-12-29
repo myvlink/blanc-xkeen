@@ -1,0 +1,4 @@
+#!/bin/sh
+[ "$IPKG_NO_SCRIPT" = 1 ] && exit 0
+case "$IPKG_INSTROOT" in ""|/) ;; *) exit 0 ;; esac
+exec /opt/etc/init.d/S96blanc-xkeen start

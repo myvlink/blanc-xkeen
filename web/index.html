@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f2f6fb">
+  <title>BlancVPN · XKeen</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v1.5"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12Q12-3.5 22 12 12 27.5 2 12Z"/><circle cx="12" cy="12" r="3.2"/></symbol>
+    <symbol id="i-hide" viewBox="0 0 24 24"><path d="m3 3 18 18M4.7 8.4Q3.3 9.9 2 12q7.2 11.2 15.1 5.2M9 5.8q7.1-2.4 13 6.2l-2.3 3.1M9.7 9.7a3.2 3.2 0 0 0 4.6 4.6"/></symbol>
+    <symbol id="i-exit" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m-1-8h12m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 22s8-7.5 8-12a8 8 0 0 0-16 0c0 4.5 8 12 8 12Z"/><circle cx="12" cy="10" r="2.6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M2.5 12h19"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 5 3 11l6 6M3 11h11.5A5.5 5.5 0 0 1 20 16.5V19"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M9.4 14.6 14.6 9.4m-2.8-2.8L14 4.4a4 4 0 0 1 5.6 5.6l-3.2 3.2a4 4 0 0 1-5.6 0M12.2 17.4 10 19.6A4 4 0 0 1 4.4 14l3.2-3.2a4 4 0 0 1 5.6 0"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 4v5.5H15M3.5 20v-5.5H9m11.4-5a8.7 8.7 0 0 0-16.1-1m-.7 6a8.7 8.7 0 0 0 16.1 1"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.6" cy="10.6" r="7.3"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12 5 5 10-10"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5.2 3.8 8.9 8 11 4.2-2.1 8-5.8 8-11V5Z"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.4"/><path d="M12 7v6m0 3v.2"/></symbol>
+  </svg>
+  <noscript>Для работы панели включите JavaScript и обновите страницу.</noscript>
+  <div id="initial" role="status">Открываем панель…</div>
+  <main id="login" class="login" hidden>
+    <div class="cover">
+      <div class="brand"><img src="/mark.svg" width="36" height="36" alt="">BlancVPN<span>XKeen</span></div>
+    </div>
+    <form id="login-form">
+      <h1>Вход в панель</h1>
+      <p class="hint">Для управления локациями VPN нужен отдельный пароль, созданный при установке панели.</p>
+      <label for="password">Пароль панели</label>
+      <div class="field">
+        <svg class="icon"><use href="#i-lock"/></svg>
+        <input id="password" type="password" required maxlength="128" autocomplete="current-password" autocapitalize="off" spellcheck="false" placeholder="Введите пароль">
+        <button type="button" class="icon-only" id="show-password" aria-label="Показать пароль"><svg class="icon"><use href="#i-eye"/></svg></button>
+      </div>
+      <p id="login-error" role="alert" class="error" hidden></p>
+      <button class="primary" type="submit">Войти</button>
+    </form>
+  </main>
+
+  <main id="dashboard" class="dashboard" hidden>
+    <header>
+      <div class="brand"><img src="/mark.svg" width="36" height="36" alt="">BlancVPN<span>XKeen</span></div>
+      <button id="logout" class="quiet"><svg class="icon"><use href="#i-exit"/></svg>Выйти</button>
+    </header>
+
+    <section class="hero" aria-labelledby="current">
+      <div class="pin"><svg class="icon"><use href="#i-pin"/></svg><span id="current-label">Текущая локация</span></div>
+      <h1 id="current"></h1>
+      <p id="current-details"></p>
+      <p id="current-exit" class="exit" hidden></p>
+      <div class="current-actions">
+        <button id="renew" class="restore" hidden>Применить новые параметры</button>
+        <button id="restore" class="restore" hidden><svg class="icon"><use href="#i-undo"/></svg>Вернуть из копии</button>
+      </div>
+    </section>
+
+    <section id="guard-panel" aria-labelledby="guard-label">
+      <div class="guard-row">
+        <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+        <div class="guard-copy">
+          <h2 id="guard-label">Kill Switch</h2>
+          <span id="guard-state" role="status"></span>
+        </div>
+        <button id="guard-toggle" role="switch" aria-labelledby="guard-label" aria-describedby="guard-state" aria-checked="false"><span aria-hidden="true"></span></button>
+      </div>
+      <div id="boot-row" class="guard-row">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg>
+        <div class="guard-copy">
+          <h2 id="boot-label">Защита при загрузке</h2>
+          <span id="boot-state" role="status"></span>
+        </div>
+        <button id="boot-toggle" role="switch" aria-labelledby="boot-label" aria-describedby="boot-state boot-note" aria-checked="false"><span aria-hidden="true"></span></button>
+      </div>
+      <p id="boot-note" class="hint"></p>
+      <div id="guard-problem" hidden>
+        <p id="guard-error" role="alert"></p>
+        <div class="actions">
+          <button id="guard-retry" class="secondary" hidden>Проверить статус</button>
+          <button id="guard-repair" class="secondary">Восстановить</button>
+          <button id="guard-disable" class="quiet">Отключить</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="notice" class="notice" hidden>
+      <svg class="icon"><use href="#i-check"/></svg>
+      <span role="status" id="message"></span>
+      <button id="dismiss" class="icon-only" aria-label="Закрыть уведомление"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="tools" id="tools" hidden>
+      <h2>Локации <span id="count"></span></h2>
+      <div class="actions">
+        <button id="refresh" class="secondary"><svg class="icon"><use href="#i-refresh"/></svg>Обновить</button>
+        <button id="change" class="secondary" aria-expanded="false" aria-controls="import-form"><svg class="icon"><use href="#i-link"/></svg>Подписка</button>
+      </div>
+    </div>
+    <form class="import" id="import-form" autocomplete="off" hidden>
+      <h2 id="import-title">Добавить подписку</h2>
+      <p class="hint">Скопируйте персональную HTTPS-ссылку из кабинета BlancVPN. Можно также вставить код Base64 или ссылки VLESS, по одной в строке.</p>
+      <label for="source">Данные подписки</label>
+      <textarea id="source" rows="3" required spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="HTTPS-ссылка, Base64 или VLESS"></textarea>
+      <p id="import-error" class="error" role="alert" hidden></p>
+      <div class="form-footer">
+        <p class="hint">Загрузка списка не меняет настройки VPN.</p>
+        <div class="actions">
+          <button type="button" class="quiet" id="cancel-import">Отмена</button>
+          <button class="primary" type="submit">Загрузить локации</button>
+        </div>
+      </div>
+    </form>
+    <section id="catalog" aria-label="Выбор локации" hidden>
+      <div class="filters">
+        <div class="field">
+          <svg class="icon"><use href="#i-search"/></svg>
+          <input type="search" id="search" placeholder="Страна, город или IP" aria-label="Страна, город или IP" autocomplete="off" spellcheck="false">
+          <button type="button" id="clear" class="icon-only" aria-label="Очистить поиск" hidden><svg class="icon"><use href="#i-close"/></svg></button>
+        </div>
+        <div class="sort-field">
+          <select id="sort" aria-label="Порядок локаций">
+            <option value="feed">Как в подписке</option>
+            <option value="asc">Задержка ↑</option>
+            <option value="desc">Задержка ↓</option>
+          </select>
+          <svg class="icon" aria-hidden="true"><use href="#i-next"/></svg>
+        </div>
+        <button id="probe" class="primary" aria-describedby="probe-note" title="Проверка запускается только вручную"><svg class="icon"><use href="#i-pulse"/></svg>Проверить все</button>
+        <button id="probe-stop" class="secondary" hidden><svg class="icon"><use href="#i-stop"/></svg>Остановить</button>
+      </div>
+      <p class="hint" id="probe-note">Выход — IP и страна, которые видит Cloudflare через VPN. Страна по IP может отличаться от названия локации.</p>
+      <div class="measurement" id="measurement" hidden>
+        <div class="measurement-status">
+          <p id="probe-info" role="status"></p>
+          <p id="probe-detail" class="hint" hidden></p>
+          <progress id="probe-progress" aria-label="Ход проверки" hidden></progress>
+          <p id="probe-error" role="alert" class="error" hidden></p>
+        </div>
+        <div id="best" hidden>
+          <span><span class="hint" id="best-label"></span> <bdi id="best-name"></bdi> <strong id="best-time"></strong><span class="exit" id="best-exit" hidden></span></span>
+          <button class="secondary" id="choose-best">Выбрать</button>
+        </div>
+      </div>
+      <div id="list" class="locations"></div>
+      <div id="empty" role="status" hidden>
+        <h3>Локаций не найдено</h3>
+        <p>Проверьте название или <button id="reset" class="text-button">сбросьте поиск</button>.</p>
+      </div>
+    </section>
+  </main>
+  <template id="row">
+    <button class="location">
+      <span class="flag" aria-hidden="true"><svg class="icon"><use href="#i-globe"/></svg></span>
+      <span class="summary"><bdi></bdi><small><span class="protocol"></span><span class="latency" hidden></span></small><span class="exit" hidden></span></span>
+      <svg class="icon right" aria-hidden="true"><use href="#i-next"/></svg>
+    </button>
+  </template>
+  <dialog id="confirm" aria-labelledby="question" aria-describedby="consequence">
+    <h2 id="question"></h2>
+    <p id="target" dir="auto"></p>
+    <p id="target-exit" class="exit" hidden></p>
+    <p class="hint" id="consequence">XKeen перезапустится. VPN на подключённых устройствах может ненадолго прерваться.</p>
+    <div class="actions">
+      <button class="secondary" id="cancel" autofocus>Отмена</button>
+      <button class="primary" id="accept">Переключить</button>
+    </div>
+    <p id="progress" aria-live="polite" hidden>Проверяем конфигурацию и перезапускаем XKeen. Это может занять до 80 секунд.</p>
+  </dialog>
+  <dialog id="guard-confirm" aria-labelledby="guard-question">
+    <h2 id="guard-question"></h2>
+    <div id="boot-enable-info" hidden>
+      <p>Панель сохранит запрет прямого выхода через PPPoE0 для политики Xkeen в KeeneticOS.</p>
+      <p class="hint">Без Entware устройства этой политики останутся без обычного доступа в интернет. Локальная сеть и панель будут доступны при работе соответствующих служб.</p>
+      <p class="hint">После запуска сохранятся исключения XKeen. Разрешённые IP используют основной маршрут роутера. Остальные политики не изменятся.</p>
+    </div>
+    <div id="boot-disable-info" hidden>
+      <p>Панель вернёт политике Xkeen разрешение на PPPoE0 и сохранит его в KeeneticOS.</p>
+      <p class="hint">Основной Kill Switch останется включён. До запуска Entware или при неисправности накопителя устройства смогут выходить напрямую.</p>
+    </div>
+    <div id="guard-enable-info" hidden>
+      <p>Если XKeen остановится или перезапустится, роутер заблокирует прямой выход в интернет по IPv4 и IPv6 для устройств домашней политики Xkeen.</p>
+      <p class="hint">Локальная сеть останется доступна. Прямые IP-исключения работают, пока загружены списки XKeen. Для доменных исключений нужен работающий Xray.</p>
+      <p class="hint">Уже открытые прямые соединения могут сохраниться. Защита начинает работать после запуска Entware и не охватывает сам роутер и другие политики.</p>
+    </div>
+    <div id="guard-disable-info" hidden>
+      <p>При остановке или перезапуске XKeen устройства домашней политики Xkeen смогут выйти в интернет напрямую. Сайты могут увидеть ваш обычный IP-адрес.</p>
+      <p class="hint">Локация VPN останется прежней.</p>
+    </div>
+    <div class="actions">
+      <button class="secondary" id="guard-cancel" autofocus>Отмена</button>
+      <button class="primary" id="guard-accept"></button>
+    </div>
+    <p id="guard-progress" aria-live="polite" hidden>Проверяем правила IPv4 и IPv6…</p>
+  </dialog>
+</body>
+</html>

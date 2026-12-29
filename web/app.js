@@ -1,0 +1,562 @@
+"use strict";
+
+const $ = id => document.getElementById(id);
+const dialog = $("confirm");
+const guardDialog = $("guard-confirm");
+const password = $("password");
+const source = $("source");
+const search = $("search");
+const sort = $("sort");
+const updates = window.BroadcastChannel ? new BroadcastChannel("blanc-panel") : null;
+let pollTimer, retryTimer, syncPending = false;
+let results = new Map();
+let state, pending, guardChange, busy = false;
+
+async function request(action, body) {
+  const options = {
+    method: body ? "POST" : "GET",
+    credentials: "same-origin",
+    mode: "same-origin",
+    redirect: "error",
+    cache: "no-store",
+  };
+  if (body) {
+    options.headers = { "Content-Type": "application/json" };
+    options.body = JSON.stringify(body);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 125000);
+  try {
+    const response = await fetch("/api/" + action, { ...options, signal: controller.signal });
+    if (response.status === 204) return null;
+    const value = await response.json();
+    if (!response.ok) throw { status: response.status, message: value.error };
+    return value;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function setError(id, message = "") {
+  $(id).textContent = message;
+  $(id).hidden = !message;
+}
+
+function notice(message = "", error = false) {
+  $("message").textContent = message;
+  $("notice").hidden = !message;
+  $("notice").classList.toggle("warning", error);
+  $("notice").querySelector("use").setAttribute("href", error ? "#i-alert" : "#i-check");
+}
+
+function reveal(show) {
+  password.type = show ? "text" : "password";
+  $("show-password").setAttribute("aria-label", show ? "Скрыть пароль" : "Показать пароль");
+  $("show-password").querySelector("use").setAttribute("href", show ? "#i-hide" : "#i-eye");
+}
+
+function signedOut(message = "") {
+  clearTimeout(pollTimer);
+  clearTimeout(retryTimer);
+  state = pending = guardChange = null;
+  results.clear();
+  for (const el of document.querySelectorAll(".exit")) showExit(el, null);
+  $("best-name").textContent = $("best-time").textContent = $("probe-info").textContent = "";
+  $("choose-best").onclick = null;
+  if (dialog.open) dialog.close();
+  if (guardDialog.open) guardDialog.close();
+  $("guard-state").textContent = $("guard-error").textContent = "";
+  source.value = search.value = password.value = "";
+  $("list").replaceChildren();
+  $("target").textContent = $("current").textContent = $("current-details").textContent = "";
+  notice();
+  reveal(false);
+  $("initial").hidden = $("dashboard").hidden = true;
+  $("login").hidden = false;
+  setError("login-error", message);
+}
+
+function importForm(open) {
+  $("import-form").hidden = !open;
+  $("change").setAttribute("aria-expanded", String(open));
+  setError("import-error");
+  source.value = "";
+  if (open && state.locations.length) source.focus();
+}
+
+function protocol(item) {
+  const transport = { tcp: "TCP", ws: "WebSocket", xhttp: "XHTTP", grpc: "gRPC" };
+  return (transport[item.network] || "") + " · " + (item.security === "reality" ? "Reality" : "TLS");
+}
+
+function normalize(text) {
+  return text.toLocaleLowerCase("ru").replaceAll("ё", "е").trim();
+}
+
+const regions = typeof Intl.DisplayNames === "function"
+  ? new Intl.DisplayNames(["ru"], { type: "region" }) : null;
+
+function exitCountry(code) {
+  if (!/^[A-Z]{2}$/.test(code || "")) return "Страна не определена";
+  const flag = String.fromCodePoint(...Array.from(code, c => 127397 + c.charCodeAt(0)));
+  return flag + " " + (code === "US" ? "США" : regions?.of(code) || code);
+}
+
+function showExit(el, result) {
+  el.replaceChildren();
+  el.hidden = result?.status !== "ok";
+  if (el.hidden) return;
+  if (!result.exitIp) {
+    el.textContent = "IP выхода не определён";
+    return;
+  }
+  const ip = document.createElement("span");
+  ip.className = "exit-ip";
+  ip.textContent = result.exitIp;
+  const country = document.createElement("span");
+  country.textContent = "Выход " + exitCountry(result.country);
+  el.append(country, " ", ip);
+}
+
+function orderedLocations() {
+  if (sort.value === "feed") return state.locations;
+  const direction = sort.value === "asc" ? 1 : -1;
+  return state.locations.slice().sort((a, b) => {
+    const left = results.get(a.id)?.ms;
+    const right = results.get(b.id)?.ms;
+    if (!left || !right) return Number(!left) - Number(!right);
+    return direction * (left - right);
+  });
+}
+
+function guardProblem() {
+  const g = state.guard;
+  return !g || !!g.error || g.enabled !== g.active || !!g.bootError || !!g.bootActive !== !!g.bootEnabled;
+}
+
+function renderGuard() {
+  const g = state.guard;
+  const problem = guardProblem();
+  const native = !!g?.bootEnabled;
+  const verified = !!g?.bootActive;
+  const bootProblem = !!g?.bootError || native !== verified;
+  $("boot-row").dataset.state = !g || bootProblem ? "error" : verified ? "on" : "off";
+  $("boot-state").textContent = !g || bootProblem ? "Не подтверждена" : verified ? "Включена · KeeneticOS" : "Выключена";
+  $("boot-toggle").setAttribute("aria-checked", String(verified));
+  $("boot-toggle").hidden = !g || bootProblem;
+  $("boot-note").textContent = !g ? "" : bootProblem ? g.bootError || "Проверьте политику Xkeen."
+    : verified ? "Доступ через провайдера ограничен до запуска Entware. Чтобы выключить Kill Switch, сначала отключите защиту при загрузке."
+    : g.active ? "Ограничивает выход в интернет до запуска Entware и при отказе накопителя."
+    : "Сначала включите Kill Switch.";
+  $("guard-disable").textContent = native ? "Отключить при загрузке" : "Отключить";
+  $("guard-panel").dataset.state = problem ? "error" : g.active ? "on" : "off";
+  $("guard-toggle").hidden = problem;
+  $("guard-toggle").setAttribute("aria-checked", String(!!g?.active));
+  $("guard-problem").hidden = !problem;
+  $("guard-retry").hidden = !!g;
+  $("guard-repair").hidden = $("guard-disable").hidden = !g;
+  if (!g) {
+    $("guard-state").textContent = "Состояние не подтверждено";
+    $("guard-error").textContent = "Проверьте статус Kill Switch перед сменой локации или возвратом из копии.";
+  } else if (problem) {
+    $("guard-state").textContent = g.active ? "Ошибка · правила IPv4 и IPv6 действуют" : "Ошибка · защита не подтверждена";
+    const reason = g.error || (bootProblem ? "Проверьте защиту при загрузке." : "Состояние правил не соответствует настройке.");
+    $("guard-error").textContent = reason + " Смена локации и возврат из копии временно недоступны.";
+  } else {
+    $("guard-state").textContent = g.active ? "Включён · IPv4 и IPv6" : "Выключен";
+    $("guard-error").textContent = "";
+  }
+}
+
+function renderProbe() {
+  const p = state.probe;
+  results = new Map(p.results.map(r => [r.id, r]));
+  showExit($("current-exit"), state.parametersChanged ? null : results.get(state.current));
+  showExit($("best-exit"), null);
+  $("probe").hidden = p.running;
+  $("probe-stop").hidden = !p.running;
+  $("renew").disabled = $("restore").disabled = p.running || guardProblem();
+  $("refresh").disabled = p.running;
+  $("guard-repair").disabled = $("guard-disable").disabled = p.running || !state.guard;
+  $("guard-toggle").disabled = p.running || !state.guard || !!state.guard.bootEnabled;
+  $("boot-toggle").disabled = p.running || !state.guard?.active || guardProblem();
+  $("import-form").querySelector(".primary").disabled = p.running;
+  $("measurement").hidden = !p.id;
+  $("best").hidden = true;
+  $("choose-best").onclick = null;
+  setError("probe-error", p.error);
+  if (!p.id) return;
+
+  const time = new Date(p.finishedAt || p.startedAt).toLocaleString("ru-RU", {
+    day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+  });
+  const label = p.stopped ? "Остановлено" : p.running ? "Проверяем" : "Ответили";
+  const count = p.running || p.stopped ? p.done : p.results.filter(r => r.status === "ok").length;
+  $("probe-info").textContent = label + " " + count + " из " + p.total + " · " + time;
+  const challenged = p.results.some(r => r.challenge && r.httpCode === 403);
+  const unusual = p.results.some(r => r.status === "ok" && r.httpCode && r.httpCode !== 200);
+  $("probe-detail").hidden = !unusual;
+  $("probe-detail").textContent = challenged
+    ? "HTTP 403 — ограничение Cloudflare. VPN передал ответ, проходить проверку не нужно."
+    : "Код HTTP относится к ответу сайта. Если указано время, VPN передал ответ.";
+  const progress = $("probe-progress");
+  progress.hidden = !p.running;
+  progress.max = p.total;
+  progress.value = p.done;
+  if (p.running) return;
+
+  let best;
+  for (const item of state.locations) {
+    const ms = results.get(item.id)?.ms;
+    if (!item.reason && ms && (!best || ms < results.get(best.id).ms)) best = item;
+  }
+  if (!best) {
+    if (p.stopped && p.done) $("probe-info").textContent += " · Нет успешных замеров";
+    return;
+  }
+  const current = state.active.includes(best.id);
+  $("best").hidden = false;
+  const partial = p.stopped || p.done < p.total;
+  $("best-label").textContent = partial
+    ? (current ? "Лучшая из проверенных уже выбрана" : "Лучшая из проверенных")
+    : (current ? "Самая быстрая уже выбрана" : "Минимальная задержка");
+  $("best-name").textContent = best.name;
+  showExit($("best-exit"), results.get(best.id));
+  $("best-time").textContent = formatProbe(results.get(best.id));
+  $("choose-best").hidden = current || !state.configured;
+  $("choose-best").disabled = guardProblem();
+  $("choose-best").onclick = () => ask(best);
+}
+
+function formatProbe(result) {
+  const code = result.httpCode;
+  return result.ms + " мс" + (code && code !== 200 ? " · HTTP " + code : "");
+}
+
+function renderList() {
+  const term = normalize(search.value);
+  const list = document.createDocumentFragment();
+  const active = new Set(state.active);
+  let count = 0;
+  for (const item of orderedLocations()) {
+    const r = results.get(item.id);
+    const extra = r?.exitIp ? [r.exitIp, r.country, exitCountry(r.country), r.country === "US" ? "Соединённые Штаты" : ""] : [];
+    if (term && !normalize([item.name, ...extra].join(" ")).includes(term)) continue;
+    const current = active.has(item.id);
+    const button = $("row").content.firstElementChild.cloneNode(true);
+    const flag = item.name.match(/[🇦-🇿]{2}/u);
+    if (flag) button.querySelector(".flag").textContent = flag[0];
+    const name = flag ? item.name.replace(flag[0], "").trim() : item.name;
+    button.querySelector("bdi").textContent = name || item.name;
+    button.querySelector(".protocol").textContent = item.reason || protocol(item);
+    if (state.probe.id) {
+      const latency = button.querySelector(".latency");
+      showExit(button.querySelector(".exit"), r);
+      latency.hidden = false;
+      latency.dataset.status = r?.status || "pending";
+      const labels = { failed: "Нет ответа", unsupported: "Не поддерживается", error: "Ошибка проверки" };
+      latency.textContent = r ? (r.status === "ok" ? formatProbe(r) : labels[r.status])
+        : state.probe.running ? "В очереди" : "Не проверено";
+    }
+    if (state.parametersChanged && item.id === state.current) {
+      button.classList.add("renewable");
+      button.setAttribute("aria-current", "true");
+      button.querySelector(".protocol").textContent = "Новые параметры · " + protocol(item);
+    }
+    if (current) {
+      button.setAttribute("aria-current", "true");
+      button.querySelector(".right use").setAttribute("href", "#i-check");
+    }
+    if (item.reason) {
+      button.classList.add("unavailable");
+      button.querySelector(".right use").setAttribute("href", "#i-alert");
+    }
+    button.disabled = state.probe.running || guardProblem() || current || !!item.reason || !state.configured;
+    button.addEventListener("click", () => ask(item));
+    list.append(button);
+    count++;
+  }
+  $("list").replaceChildren(list);
+  $("count").textContent = term ? count + " из " + state.locations.length : count;
+  $("empty").hidden = count !== 0;
+  $("clear").hidden = !search.value;
+}
+
+function display(next, reset = false) {
+  const previous = state;
+  state = next;
+  const filled = state.locations.length > 0;
+  const selected = state.locations.find(item => item.id === state.current);
+  $("initial").hidden = $("login").hidden = true;
+  $("dashboard").hidden = false;
+  $("tools").hidden = $("catalog").hidden = !filled;
+  $("refresh").hidden = !state.refreshable;
+  $("restore").hidden = !state.backup;
+  $("renew").hidden = !state.parametersChanged || !selected;
+  $("cancel-import").hidden = !filled;
+  $("import-title").textContent = filled ? "Заменить подписку" : "Добавить подписку";
+  $("current-label").textContent = filled ? "Текущая локация" : "BlancVPN";
+  let title = "Локации VPN";
+  let details = "Добавьте подписку, чтобы выбирать сервер на роутере.";
+  if (filled) {
+    title = selected ? selected.name : "Сервер вне списка";
+    details = selected ? protocol(selected) : "Xray использует другую конфигурацию.";
+  }
+  if (selected && state.parametersChanged) {
+    details = "В подписке новые параметры. Роутер использует прежние. Замеры в списке относятся к новым.";
+  }
+  if (!state.configured) {
+    title = "Конфигурация недоступна";
+    details = "Проверьте настройки выхода VLESS в Xray. Переключение пока недоступно.";
+  }
+  $("current").textContent = title;
+  $("current-details").textContent = details;
+  if (reset) {
+    search.value = "";
+    sort.value = "feed";
+  }
+  if (reset || !previous || !!previous.locations.length !== filled) importForm(!filled);
+  renderGuard();
+  renderProbe();
+  renderList();
+}
+
+function ask(item) {
+  if (busy || state.probe.running || guardProblem()) return;
+  pending = item ? { action: "apply", id: item.id } : { action: "restore" };
+  const renewing = item && item.id === state.current && state.parametersChanged;
+  $("question").textContent = renewing ? "Применить новые параметры?" : item ? "Сменить локацию?" : "Вернуть настройки из копии?";
+  showExit($("target-exit"), item ? results.get(item.id) : null);
+  $("target").textContent = item ? item.name : "Роутер вернётся к настройкам до последнего переключения.";
+  $("accept").textContent = renewing ? "Применить" : item ? "Переключить" : "Восстановить";
+  dialog.showModal();
+}
+
+function askGuard(enabled, boot = false) {
+  if (busy || !state?.guard || state.probe.running) return;
+  guardChange = { revision: state.revision, enabled, boot };
+  const verb = enabled ? (guardProblem() ? "Восстановить" : "Включить") : "Отключить";
+  $("guard-question").textContent = verb + (boot ? " защиту при загрузке?" : " Kill Switch?");
+  $("guard-accept").textContent = verb;
+  const info = (boot ? "boot" : "guard") + (enabled ? "-enable-info" : "-disable-info");
+  for (const id of ["guard-enable-info","guard-disable-info","boot-enable-info","boot-disable-info"]) $(id).hidden = info !== id;
+  guardDialog.setAttribute("aria-describedby", info);
+  $("guard-progress").textContent = boot ? "Проверяем политику и сохранение в KeeneticOS…" : "Проверяем правила IPv4 и IPv6…";
+  guardDialog.showModal();
+}
+
+function loading(action, value) {
+  busy = value;
+  const button = action === "login" ? $("login-form").querySelector(".primary")
+    : action === "import" ? $("import-form").querySelector(".primary")
+    : action === "state" ? $("guard-retry")
+    : action === "probe/stop" ? $("probe-stop") : $(action);
+  if (button) {
+    button.classList.toggle("busy", value);
+    if (button.tagName === "BUTTON") {
+      button.disabled = value || !!(state?.probe.running && ["import", "refresh", "restore"].includes(action))
+        || !!(action === "restore" && state && guardProblem());
+    }
+  }
+  $("dashboard").setAttribute("aria-busy", String(value));
+  $("login-form").setAttribute("aria-busy", String(value));
+  if (action === "apply" || action === "restore") {
+    dialog.querySelector(".actions").hidden = value;
+    $("progress").hidden = !value;
+  }
+  if (action === "guard" || action === "boot") {
+    guardDialog.querySelector(".actions").hidden = value;
+    $("guard-progress").hidden = !value;
+  }
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  if (state?.probe.running && !busy && !document.hidden) pollTimer = setTimeout(pollProbe, 1000);
+}
+
+async function pollProbe() {
+  const view = state;
+  try {
+    const p = await request("probe");
+    // A stop, logout or dashboard update may have overtaken this request.
+    if (state !== view || busy) return;
+    if (p.id !== view.probe.id) {
+      synchronize();
+      return;
+    }
+    setError("probe-error");
+    if (view.probe.done !== p.done || !p.running) {
+      state.probe = p;
+      renderProbe();
+      renderList();
+    }
+  } catch (error) {
+    if (state !== view || busy) return;
+    if (error.status === 401) signedOut(error.message);
+    else if (error.status !== 423) setError("probe-error", "Нет ответа от панели. Повторяем запрос…");
+  } finally {
+    if (state === view) schedulePoll();
+  }
+}
+
+function synchronize() {
+  if (busy) syncPending = true;
+  else if (state) run("state");
+}
+
+const success = {
+  apply: "Локация изменена. XKeen перезапущен.",
+  restore: "Настройки из резервной копии восстановлены.",
+  import: "Локации загружены. Настройки VPN сохранены без изменений.",
+  refresh: "Список обновлён. Настройки VPN сохранены без изменений.",
+};
+
+// Tabs notified at the same time can contend for the panel lock.
+function retryState(attempt) {
+  retryTimer = setTimeout(() => run("state", undefined, attempt + 1), 200 * 2 ** attempt);
+}
+
+async function run(action, data, attempt = 0) {
+  if (busy) return;
+  const revision = state?.revision;
+  const renewing = action === "apply" && state?.parametersChanged && data?.id === state.current;
+  clearTimeout(pollTimer);
+  clearTimeout(retryTimer);
+  notice();
+  setError("login-error");
+  setError("import-error");
+  loading(action, true);
+  try {
+    const result = await request(action, data);
+    if (action !== "state" && action !== "login") updates?.postMessage("changed");
+    if (action === "logout") {
+      signedOut();
+      return;
+    }
+    display(result, ["import", "refresh", "login"].includes(action));
+    if (success[action]) {
+      notice(result.unchanged ? "Эта локация уже выбрана. Настройки не изменились." : renewing ? "Параметры обновлены. Локация сохранена." : success[action]);
+      window.scrollTo(0, 0);
+    }
+  } catch (error) {
+    let message = error.status ? error.message : "Нет ответа от панели. Проверьте подключение к домашней сети и обновите страницу.";
+    if (error.status === 401 && action !== "login") {
+      signedOut(action === "state" && !state ? "" : message);
+      return;
+    }
+    // A write may already have taken effect, including in another tab.
+    // Discard the previous guard reading until a fresh dashboard arrives.
+    const uncertainWrite = ["guard", "boot", "apply", "restore"].includes(action)
+      && (!error.status || error.status === 422 || error.status >= 500);
+    const refresh = action !== "state" && (uncertainWrite || [409, 422, 423].includes(error.status));
+    if (state?.guard && (action === "state" || refresh)) display({ ...state, guard: null });
+    if (uncertainWrite) updates?.postMessage("changed");
+    if (action === "state" && error.status === 423 && attempt < 3) {
+      retryState(attempt);
+      return;
+    }
+    if (!state) {
+      signedOut(message);
+      return;
+    }
+    // Reload the live view after a conflict or a failed restart. Never retry a write.
+    if (refresh) {
+      try {
+        display(await request("state"));
+        if (!uncertainWrite && revision !== state.revision) updates?.postMessage("changed");
+      } catch (refreshError) {
+        if (refreshError.status === 401) { signedOut(refreshError.message); return; }
+        if (refreshError.status === 423) retryState(0);
+        else message += " Проверьте статус Kill Switch ещё раз.";
+      }
+    }
+    if (action === "import" && !$("import-form").hidden) {
+      setError("import-error", message);
+    } else {
+      notice(message, true);
+      window.scrollTo(0, 0);
+    }
+  } finally {
+    loading(action, false);
+    if (action !== "state" || revision !== state?.revision || !state?.guard) {
+      if (dialog.open) dialog.close();
+      if (guardDialog.open) guardDialog.close();
+    }
+    schedulePoll();
+    if (syncPending) {
+      syncPending = false;
+      synchronize();
+    }
+  }
+}
+
+$("show-password").onclick = () => reveal(password.type === "password");
+$("login-form").onsubmit = event => {
+  event.preventDefault();
+  const value = password.value.trim();
+  password.value = "";
+  reveal(false);
+  run("login", { password: value });
+};
+$("logout").onclick = () => run("logout", {});
+$("dismiss").onclick = () => notice();
+$("change").onclick = () => { if (!busy) importForm($("import-form").hidden); };
+$("cancel-import").onclick = () => { if (!busy) importForm(false); };
+$("import-form").onsubmit = event => {
+  event.preventDefault();
+  if (busy || state.probe.running) return;
+  const value = source.value;
+  source.value = "";
+  run("import", { revision: state.revision, source: value });
+};
+$("refresh").onclick = () => run("refresh", { revision: state.revision });
+$("renew").onclick = () => {
+  const loc = state.locations.find(item => item.id === state.current);
+  if (loc && state.parametersChanged) ask(loc);
+};
+$("restore").onclick = () => ask(null);
+$("guard-toggle").onclick = () => askGuard(!state.guard?.active);
+$("guard-retry").onclick = () => run("state");
+$("boot-toggle").onclick = () => askGuard(!state.guard?.bootEnabled, true);
+$("guard-repair").onclick = () => askGuard(true, !!state.guard?.bootEnabled && !!state.guard?.bootError);
+$("guard-disable").onclick = () => askGuard(false, !!state.guard?.bootEnabled);
+$("guard-cancel").onclick = () => guardDialog.close();
+guardDialog.oncancel = event => { if (busy) event.preventDefault(); };
+guardDialog.onclose = () => { guardChange = null; };
+$("guard-accept").onclick = () => {
+  if (guardChange && guardChange.revision === state?.revision) {
+    const { boot, revision, enabled } = guardChange;
+    run(boot ? "boot" : "guard", { revision, enabled, confirm: true });
+  }
+};
+$("cancel").onclick = () => dialog.close();
+dialog.oncancel = event => { if (busy) event.preventDefault(); };
+dialog.onclose = () => { pending = null; showExit($("target-exit"), null); };
+$("accept").onclick = () => {
+  const { action, id } = pending;
+  run(action, { revision: state.revision, id });
+};
+// Both actions occupy the same spot. A fast response can swap buttons
+// before a second click arrives.
+let nextProbeClick = 0;
+$("probe").onclick = $("probe-stop").onclick = event => {
+  const now = performance.now();
+  if (busy || now < nextProbeClick || event.currentTarget.hidden) return;
+  nextProbeClick = now + 450;
+  run(state.probe.running ? "probe/stop" : "probe", { revision: state.revision });
+};
+sort.onchange = renderList;
+search.oninput = renderList;
+$("reset").onclick = $("clear").onclick = () => {
+  search.value = "";
+  renderList();
+  search.focus();
+};
+if (updates) updates.onmessage = synchronize;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearTimeout(pollTimer);
+  else synchronize();
+});
+window.addEventListener("pageshow", event => { if (event.persisted) synchronize(); });
+run("state");

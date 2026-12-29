@@ -1,0 +1,352 @@
+"""Проверка готового пакета. Временный /opt не связан с роутером."""
+import gzip
+import io
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tarfile
+import tempfile
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = "1.4.4-1"
+IPK = ROOT / f"dist/blanc-xkeen_{VERSION}_aarch64-3.10.ipk"
+INIT = "./opt/etc/init.d/S96blanc-xkeen"
+EARLY = "./opt/etc/init.d/S04blanc-guard"
+HOOK = "./opt/etc/ndm/netfilter.d/blanc-guard.sh"
+BINARY = "./opt/sbin/blanc-xkeen"
+
+
+class Package(unittest.TestCase):
+    def archive(self, raw, expected):
+        result = {}
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
+            self.assertCountEqual(tar.getnames(), list(expected))
+            for entry in tar:
+                self.assertEqual((entry.uid, entry.gid), (0, 0))
+                self.assertEqual(entry.mode, expected[entry.name], entry.name)
+                if entry.isdir():
+                    continue
+                self.assertTrue(entry.isfile(), entry.name)
+                result[entry.name] = tar.extractfile(entry).read()
+        return result
+
+    def test_unexpected_embedded_file_is_rejected(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as staging:
+            project = Path(staging)
+            for source in [ROOT / "go.mod", ROOT / "build.sh", *ROOT.glob("*.go")]:
+                shutil.copy(source, project)
+            shutil.copytree(ROOT / "web", project / "web")
+            shutil.copytree(ROOT / "packaging", project / "packaging")
+            (project / "web/password").write_text("sentinel")
+            result = subprocess.run(["./build.sh"], cwd=project, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("web/", result.stderr)
+            self.assertFalse((project / "dist" / IPK.name).exists())
+
+    def test_package(self):
+        self.assertTrue((ROOT / "build.sh").is_file(), "отсутствует build.sh")
+        result = subprocess.run(["./build.sh"], cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE)
+        self.assertEqual(result.stdout.splitlines(), [str(IPK.relative_to(ROOT))])
+        outer = self.archive(IPK.read_bytes(), {
+            "./debian-binary": 0o644, "./data.tar.gz": 0o644, "./control.tar.gz": 0o644,
+        })
+        self.assertEqual(outer["./debian-binary"], b"2.0\n")
+        control = self.archive(outer["./control.tar.gz"], {
+            ".": 0o755, "./control": 0o644, "./postinst": 0o755, "./prerm": 0o755,
+        })
+        fields = dict(line.split(": ", 1) for line in control["./control"].decode().splitlines())
+        self.assertEqual(fields["Package"], "blanc-xkeen")
+        self.assertEqual(fields["Version"], VERSION)
+        self.assertEqual(fields["Architecture"], "aarch64-3.10")
+        self.assertEqual(fields["Depends"], "ca-bundle")
+        self.assertEqual(int(fields["Installed-Size"]), len(gzip.decompress(outer["./data.tar.gz"])))
+        data = self.archive(outer["./data.tar.gz"], dict.fromkeys([
+            ".", "./opt", "./opt/etc", "./opt/etc/init.d", "./opt/etc/ndm",
+            "./opt/etc/ndm/netfilter.d", "./opt/sbin", EARLY, INIT, HOOK, BINARY,
+        ], 0o755))
+        for name in (INIT, EARLY, HOOK, "postinst", "prerm"):
+            script = data[name] if name in data else control["./" + name]
+            self.assertEqual(script, (ROOT / "packaging" / Path(name).name).read_bytes())
+            subprocess.run(["/bin/sh", "-n"], input=script, check=True)
+        elf = data[BINARY]
+        self.assertEqual(elf[:6], b"\x7fELF\x02\x01")  # ELF64, little endian
+        self.assertEqual(struct.unpack_from("<H", elf, 18)[0], 183)  # EM_AARCH64
+        off, = struct.unpack_from("<Q", elf, 32)
+        size, count = struct.unpack_from("<HH", elf, 54)
+        types = {struct.unpack_from("<I", elf, off+i*size)[0] for i in range(count)}
+        self.assertIn(1, types)
+        self.assertFalse(types & {2, 3})  # PT_DYNAMIC, PT_INTERP
+        for asset in ("index.html", "app.js", "style.css"):
+            self.assertTrue((ROOT / "web" / asset).read_bytes() in elf, f"не встроен web/{asset}")
+        self.assertNotIn(str(ROOT).encode(), elf)
+        self.assertNotIn(b"demo-test-only", elf)
+
+
+class Service(unittest.TestCase):
+    """Вместо /proc и BusyBox используем изолированные файлы и команды."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.init = self.root / INIT
+        self.early = self.root / EARLY
+        self.hook = self.root / HOOK
+        self.binary = self.root / BINARY
+        self.proc = self.root / "proc"
+        self.state = self.root / "opt/etc/blanc-xkeen"
+        self.marker = self.state / "guard.enabled"
+        self.calls = self.root / "guard-calls"
+        self.bin = self.root / "opt/bin"
+        self.pidfile = self.root / "opt/var/run/blanc-xkeen.pid"
+        for path in (self.init.parent, self.hook.parent, self.binary.parent, self.state, self.bin, self.pidfile.parent,
+                     self.proc / "41", self.proc / "42"):
+            path.mkdir(parents=True)
+        (self.proc / "41/exe").symlink_to("/bin/sh")  # чужой процесс с тем же именем
+        (self.state / "password").write_text("existing")
+        self.write(self.binary, """#!/bin/sh
+echo "$*" >> "$TEST_ROOT/guard-calls"
+case "$*" in
+    "guard ensure")
+        if [ "$NESTED" = 1 ]; then
+            NESTED=0 table=filter "$TEST_ROOT/opt/etc/ndm/netfilter.d/blanc-guard.sh" hook
+        fi
+        if [ -e "$TEST_ROOT/xtables.lock" ]; then
+            rm "$TEST_ROOT/xtables.lock"
+            exit 1
+        fi
+        [ "$RCI" != down ] ;;
+    "guard status")
+        [ "$ORPHAN" != 1 ] || exit 1
+        if [ -e "$TEST_ROOT/opt/etc/blanc-xkeen/guard.enabled" ]; then
+            echo '{"enabled":true,"active":true}'
+        else
+            echo '{"enabled":false,"active":false}'
+        fi ;;
+    *) exit 2 ;;
+esac
+""")
+        self.write(self.bin / "pidof", '#!/bin/sh\n[ "$1" = blanc-xkeen ] && echo 41 43 42\n')
+        self.write(self.binary.parent / "start-stop-daemon", r"""#!/bin/sh
+binary="$TEST_ROOT/opt/sbin/blanc-xkeen"
+pidfile="$TEST_ROOT/opt/var/run/blanc-xkeen.pid"
+case "$*" in
+    "-S -b -x $binary")
+        [ "$TEST_ROOT/proc/43/exe" -ef "$binary" ] && exit 1 ;;
+    "-S -b -x $binary -m -p $pidfile")
+        if [ -f "$pidfile" ] && [ "$TEST_ROOT/proc/$(cat "$pidfile")/exe" -ef "$binary" ]; then
+            exit 1
+        fi
+        echo 42 > "$pidfile" ;;
+    *) exit 2 ;;
+esac
+echo "$SSL_CERT_FILE $PATH" >> "$TEST_ROOT/starts"
+[ "$FAIL" = 1 ] && exit 0
+printf '%s\000' "$binary" > "$TEST_ROOT/proc/42/cmdline"
+ln -s "$binary" "$TEST_ROOT/proc/42/exe"
+""")
+        for dest in (self.init, self.root / "postinst", self.root / "prerm", self.early, self.hook):
+            source = ROOT / "packaging" / dest.name
+            self.assertTrue(source.is_file(), f"отсутствует {dest.name}")
+            script = source.read_text().replace("#!/opt/bin/sh", "#!/bin/sh", 1)
+            script = script.replace("/opt/", f"{self.root}/opt/").replace("/proc/", f"{self.root}/proc/")
+            if dest == self.early:
+                header, rest = script.split("\n", 1)
+                script = header + "\n" + """
+sleep() {
+    echo "$1" >> "$TEST_ROOT/delays"
+    if [ "$DISABLE" = 1 ]; then
+        rm "$TEST_ROOT/opt/etc/blanc-xkeen/guard.enabled"
+    fi
+    # При запуске панели разрешаем повтор только после возврата из S96.
+    while [ -f "$TEST_ROOT/hold" ]; do command sleep 0.02; done
+}
+""" + rest
+            if dest == self.init:
+                # Реальные сигналы не посылаем. Имитируем завершение после двух ожиданий.
+                header, rest = script.split("\n", 1)
+                script = header + "\n" + """
+kill() { pending=1; echo "$*" >> "$TEST_ROOT/signals"; }
+sleep() {
+    [ "$pending" = 1 ] || return 0
+    echo "$1" >> "$TEST_ROOT/waits"
+    if [ "$HANG" != 1 ] && [ "$(wc -l < "$TEST_ROOT/waits")" -ge 2 ]; then
+        pending=0
+        rm -f "$TEST_ROOT/proc/42/exe"
+        if [ "$ENABLE_ON_STOP" = 1 ]; then
+            echo fff > "$TEST_ROOT/opt/etc/blanc-xkeen/guard.enabled"
+        fi
+    fi
+}
+""" + rest
+            self.write(dest, script)
+
+    def write(self, path, text):
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def invoke(self, *args, script=None, ok=True, **env):
+        result = subprocess.run([script or self.init, *args], capture_output=True, text=True,
+                                timeout=10, env={"TEST_ROOT": str(self.root), "PATH": "/bin:/usr/bin", **env})
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result
+
+    def await_ensures(self, count):
+        for _ in range(200):
+            if self.calls.exists() and len(self.calls.read_text().splitlines()) >= count:
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.calls.read_text().splitlines(), ["guard ensure"] * count)
+
+    def test_boot_retries_ensure_without_blocking_panel(self):
+        self.marker.write_text("fff\n")
+        self.invoke("start", script=self.early, RCI="down")
+        self.assertEqual(self.calls.read_text().splitlines(), ["guard ensure"] * 2)
+        self.assertFalse((self.root / "starts").exists())
+        hold = self.root / "hold"
+        hold.touch()
+        try:
+            self.invoke("start", RCI="down")
+            self.invoke("status")
+        finally:
+            hold.unlink()
+        self.await_ensures(4)
+        self.invoke("stop")
+        self.invoke("stop", script=self.early)
+        self.assertEqual(self.calls.read_text().splitlines(), ["guard ensure"] * 4)
+        self.assertEqual(self.marker.read_text(), "fff\n")
+
+    def test_filter_retries_once_after_contention_unless_disabled(self):
+        self.marker.write_text("fff\n")
+        (self.root / "xtables.lock").touch()
+        self.invoke("hook", script=self.hook, table="filter", NESTED="1")
+        self.assertEqual(self.calls.read_text().splitlines(), ["guard ensure"] * 2)
+        self.assertEqual((self.root / "delays").read_text().splitlines(), ["1"])
+        self.invoke("hook", script=self.hook, table="filter", DISABLE="1", RCI="down")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.calls.read_text().splitlines(), ["guard ensure"] * 3)
+
+    def test_filter_hook_ignores_unrelated_tables_and_recursion(self):
+        self.marker.write_text("fff\n")
+        for table in ("raw", "nat", "mangle", "security"):
+            self.invoke("hook", script=self.hook, table=table, type="iptables")
+        self.invoke("hook", script=self.hook, table="filter", type="ebtables")
+        self.invoke("hook", script=self.hook, family="bridge")
+        self.assertFalse(self.calls.exists())
+        for event in ({"type": "iptables", "table": "filter"}, {"type": "ip6tables", "table": "filter"},
+                      {"family": "inet6"}, {}):
+            self.invoke("hook", script=self.hook, NESTED="1", **event)
+        self.assertEqual(self.calls.read_text().splitlines(), ["guard ensure"] * 4)
+        self.assertFalse((self.root / "starts").exists())
+
+    def test_boot_hook(self):
+        self.marker.write_text("ffffaaa\n")
+        self.invoke("hook", script=self.hook, table="mangle", type="iptables")
+        self.assertFalse(self.calls.exists())
+        (self.state / "boot.enabled").write_text("Policy0 PPPoE0\n")
+        self.invoke("hook", script=self.hook, table="mangle", type="iptables")
+        self.invoke("hook", script=self.hook, table="mangle", type="ip6tables")
+        self.assertEqual(self.calls.read_text().splitlines(), ["guard ensure"] * 2)
+        self.marker.unlink()
+        self.invoke("remove", script=self.root / "prerm", ok=False)
+
+    def test_enabled_restart_upgrade_and_remove(self):
+        self.marker.write_text("fff\n")
+        self.invoke("start")
+        self.await_ensures(1)
+        self.invoke("restart")
+        self.await_ensures(2)
+        self.invoke("upgrade", VERSION, script=self.root / "prerm")
+        self.invoke("status", ok=False)
+        self.assertEqual(self.marker.read_text(), "fff\n")
+        self.invoke("configure", script=self.root / "postinst")
+        self.invoke("status")
+        self.await_ensures(3)
+        self.assertEqual(self.marker.read_text(), "fff\n")
+        result = self.invoke("remove", script=self.root / "prerm", ok=False)
+        self.assertIn("guard off", result.stderr)
+        self.assertEqual(self.marker.read_text(), "fff\n")
+        self.invoke("status")
+        self.marker.unlink()
+        self.invoke("remove", script=self.root / "prerm", ORPHAN="1", ok=False)
+        self.invoke("status")
+        self.invoke("remove", script=self.root / "prerm")
+        self.invoke("status", ok=False)
+
+    def test_remove_detects_inflight_enable(self):
+        self.invoke("start")
+        self.invoke("remove", script=self.root / "prerm", ENABLE_ON_STOP="1", ok=False)
+        self.assertTrue(self.marker.exists())
+        self.invoke("status")
+
+    def test_guard_process_is_not_the_panel(self):
+        cli = self.proc / "43"
+        cli.mkdir()
+        (cli / "exe").symlink_to(self.binary)
+        (cli / "cmdline").write_bytes(str(self.binary).encode() + b"\0guard\0ensure\0")
+        self.pidfile.write_text("43\n")  # после сбоя PID мог достаться CLI
+        self.invoke("status", ok=False)
+        self.invoke("stop")
+        self.assertFalse((self.root / "signals").exists())
+        self.invoke("start")
+        self.invoke("status")
+        self.invoke("stop")
+        self.invoke("status", ok=False)
+        self.assertEqual((self.root / "signals").read_text().splitlines(), ["-TERM 42"])
+        self.assertFalse(self.pidfile.exists())
+
+    def test_install_restart_upgrade_and_remove(self):
+        self.invoke("start", script=self.early)
+        self.invoke("hook", script=self.hook, table="filter")
+        self.invoke("status", ok=False)
+        self.invoke("stop")
+        self.assertFalse((self.root / "signals").exists())
+        self.invoke("configure", script=self.root / "postinst")
+        self.invoke("start")
+        self.invoke("status")
+        env, = (self.root / "starts").read_text().splitlines()
+        cert, path = env.split(" ", 1)
+        self.assertEqual(cert, str(self.root / "opt/etc/ssl/cert.pem"))
+        self.assertIn(str(self.bin), path.split(":"))
+        self.assertIn(str(self.binary.parent), path.split(":"))
+        self.invoke("restart")
+        self.invoke("status")
+        self.assertEqual(len((self.root / "starts").read_text().splitlines()), 2)
+        self.invoke("upgrade", VERSION, script=self.root / "prerm")
+        self.invoke("status", ok=False)
+        self.assertEqual((self.root / "signals").read_text().splitlines(), ["-TERM 42", "-TERM 42"])
+        self.invoke("configure", script=self.root / "postinst")
+        self.invoke("status")
+        self.assertEqual(len((self.root / "starts").read_text().splitlines()), 3)
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.marker.exists())
+        self.invoke("remove", script=self.root / "prerm")
+        self.invoke("status", ok=False)
+        self.assertEqual((self.state / "password").read_text(), "existing")
+
+    def test_timeout_never_forces_or_restarts(self):
+        self.invoke("start")
+        self.invoke("restart", HANG="1", ok=False)
+        self.assertEqual((self.root / "signals").read_text().splitlines(), ["-TERM 42"])
+        self.assertGreaterEqual(sum(map(int, (self.root / "waits").read_text().splitlines())), 120)
+        self.assertEqual(len((self.root / "starts").read_text().splitlines()), 1)
+        self.invoke("status")
+
+    def test_offline_and_failed_start(self):
+        self.marker.write_text("fff\n")
+        self.invoke("configure", script=self.root / "postinst", IPKG_NO_SCRIPT="1")
+        self.invoke("configure", script=self.root / "postinst", IPKG_INSTROOT="/staging")
+        self.invoke("remove", script=self.root / "prerm", IPKG_NO_SCRIPT="1")
+        self.invoke("remove", script=self.root / "prerm", IPKG_INSTROOT="/staging")
+        self.assertFalse(self.calls.exists())
+        self.assertFalse((self.root / "starts").exists())
+        self.invoke("configure", script=self.root / "postinst", FAIL="1", ok=False)
+        self.invoke("status", ok=False)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

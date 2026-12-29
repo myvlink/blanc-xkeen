@@ -1,0 +1,19 @@
+#!/opt/bin/sh
+# Ранний старт до XKeen. При недоступном RCI ensure может восстановить
+# правила по сохранённой метке и всё равно вернуть ошибку.
+case "$1" in
+    start|restart)
+        [ "$BLANC_GUARD_RESTORE" = 1 ] && exit 0
+        export BLANC_GUARD_RESTORE=1
+        # При перестройке filter блокировка xtables может пережить тайм-аут чтения.
+        for attempt in 1 2; do
+            [ -f /opt/etc/blanc-xkeen/guard.enabled ] || exit 0
+            /opt/sbin/blanc-xkeen guard ensure && exit 0
+            [ "$attempt" = 1 ] && sleep 1
+        done
+        exit 0
+        ;;
+    stop) exit 0 ;;
+    status) exec /opt/sbin/blanc-xkeen guard status ;;
+    *) exit 2 ;;
+esac

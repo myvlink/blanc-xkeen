@@ -1,0 +1,22 @@
+#!/bin/sh
+[ "$IPKG_NO_SCRIPT" = 1 ] && exit 0
+case "$IPKG_INSTROOT" in ""|/) ;; *) exit 0 ;; esac
+panel=/opt/etc/init.d/S96blanc-xkeen
+[ "$1" = remove ] || exec "$panel" stop
+
+refuse() {
+    echo "Удаление отменено. Сначала отключите защиту при загрузке, затем Kill Switch командой /opt/sbin/blanc-xkeen guard off." >&2
+    exit 1
+}
+
+marker=/opt/etc/blanc-xkeen/guard.enabled
+# status также выявляет осиротевшие правила при отсутствии маркера.
+if [ -e /opt/etc/blanc-xkeen/boot.enabled ] || [ -e "$marker" ] || ! /opt/sbin/blanc-xkeen guard status >/dev/null; then
+    refuse
+fi
+"$panel" stop || exit 1
+# Во время остановки могла завершиться операция включения из панели.
+if [ -e /opt/etc/blanc-xkeen/boot.enabled ] || [ -e "$marker" ]; then
+    "$panel" start
+    refuse
+fi

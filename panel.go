@@ -1,0 +1,480 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+//go:embed web/*
+var assets embed.FS
+
+const sessionCookie = "blanc_session"
+
+type failures struct {
+	count int
+	until time.Time
+}
+
+type probeStatus struct {
+	ID         string        `json:"id"`
+	Running    bool          `json:"running"`
+	Stopped    bool          `json:"stopped"`
+	Total      int           `json:"total"`
+	Done       int           `json:"done"`
+	StartedAt  *time.Time    `json:"startedAt,omitempty"`
+	FinishedAt *time.Time    `json:"finishedAt,omitempty"`
+	Results    []ProbeResult `json:"results"`
+	Error      string        `json:"error,omitempty"`
+}
+
+type probeJob struct {
+	mu     sync.Mutex
+	status probeStatus
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+type panel struct {
+	host, origin, password string
+	lan                    netip.Prefix
+	config                 *ConfigManager
+	fetch                  func(context.Context, string) ([]Location, error)
+	measure                func(context.Context, []Location, func(ProbeResult)) error
+
+	auth     sync.Mutex
+	sessions map[string]time.Time
+	failed   map[netip.Addr]failures
+
+	operation          sync.Mutex
+	generation, source string
+	locations          []Location
+	bindings           locationBindings
+	job                *probeJob
+	closing            bool
+}
+
+func newPanel(config *ConfigManager) (*panel, error) {
+	if err := os.MkdirAll(config.StateDir, 0700); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(config.StateDir)
+	if err != nil || !info.IsDir() || os.Chmod(config.StateDir, 0700) != nil {
+		return nil, errors.New("недоступен каталог панели")
+	}
+	password, err := passwordFile(config.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	app := &panel{
+		host: panelAddr, origin: "https://" + panelAddr, password: password,
+		lan:    netip.MustParsePrefix("192.168.1.0/24"),
+		config: config, fetch: fetchFeed, measure: runProbes,
+		sessions: make(map[string]time.Time), failed: make(map[netip.Addr]failures),
+		generation: randomToken(), locations: []Location{},
+	}
+	if err := app.loadLocations(); err != nil {
+		return nil, err
+	}
+	return app, nil
+}
+
+func fail(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
+func (p *panel) authorized(token string) bool {
+	p.auth.Lock()
+	defer p.auth.Unlock()
+	return time.Now().Before(p.sessions[token])
+}
+
+func (p *panel) login(w http.ResponseWriter, addr netip.Addr, password string, cookie *http.Cookie) bool {
+	p.auth.Lock()
+	defer p.auth.Unlock()
+	now := time.Now()
+	attempt := p.failed[addr]
+	if !now.Before(attempt.until) {
+		attempt = failures{until: now.Add(time.Minute)}
+	}
+	if attempt.count >= 5 {
+		w.Header().Set("Retry-After", "60")
+		fail(w, 429, "Слишком много попыток. Повторите вход через минуту.")
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(password), []byte(p.password)) != 1 {
+		attempt.count++
+		p.failed[addr] = attempt
+		fail(w, 401, "Неверный пароль панели. Проверьте его и повторите вход.")
+		return false
+	}
+	delete(p.failed, addr)
+	delete(p.sessions, cookie.Value)
+	var oldest string
+	for token, expires := range p.sessions {
+		if !now.Before(expires) {
+			delete(p.sessions, token)
+			continue
+		}
+		if oldest == "" || expires.Before(p.sessions[oldest]) {
+			oldest = token
+		}
+	}
+	if len(p.sessions) >= 16 {
+		delete(p.sessions, oldest)
+	}
+	cookie.Value = randomToken()
+	p.sessions[cookie.Value] = now.Add(12 * time.Hour)
+	http.SetCookie(w, cookie)
+	return true
+}
+
+type command struct {
+	Enabled  *bool  `json:"enabled"`
+	Confirm  bool   `json:"confirm"`
+	Password string `json:"password"`
+	ID       string `json:"id"`
+	Revision string `json:"revision"`
+	Source   string `json:"source"`
+}
+
+func readCommand(w http.ResponseWriter, r *http.Request) *command {
+	if content, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); content != "application/json" {
+		fail(w, 415, "Нужен запрос в формате JSON.")
+		return nil
+	}
+	limit := int64(4096)
+	if r.URL.Path == "/api/import" {
+		limit = maxFeedBytes + (128 << 10)
+	}
+	body := http.MaxBytesReader(w, r.Body, limit)
+	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+	var cmd *command
+	err := decoder.Decode(&cmd)
+	if err == nil && cmd != nil {
+		if err = decoder.Decode(new(any)); err == io.EOF && len(cmd.Source) <= maxFeedBytes {
+			return cmd
+		}
+	}
+	var large *http.MaxBytesError
+	if errors.As(err, &large) || cmd != nil && len(cmd.Source) > maxFeedBytes {
+		fail(w, 413, "Слишком много данных. Максимальный размер подписки — 2 МиБ.")
+	} else {
+		fail(w, 400, "Проверьте формат запроса.")
+	}
+	return nil
+}
+
+func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "same-origin")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	origins := r.Header.Values("Origin")
+	if err != nil || !p.lan.Contains(peer.Addr()) || r.Host != p.host ||
+		len(origins) > 1 || len(origins) == 1 && origins[0] != p.origin || r.Method == http.MethodPost && len(origins) != 1 {
+		fail(w, 403, "Запрос отклонён. Откройте панель в домашней сети.")
+		return
+	}
+	path := r.URL.Path
+	switch path {
+	case "/", "/app.js", "/style.css", "/alps.svg", "/mark.svg":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			fail(w, 405, "Недопустимый метод.")
+			return
+		}
+		if path == "/" {
+			path = "/index.html"
+		}
+		data, err := assets.ReadFile("web" + path)
+		if err != nil {
+			fail(w, 404, "Файл не найден.")
+			return
+		}
+		contentType := map[string]string{"/index.html": "text/html; charset=utf-8", "/app.js": "text/javascript; charset=utf-8", "/style.css": "text/css; charset=utf-8"}[path]
+		if contentType == "" {
+			contentType = "image/svg+xml"
+		}
+		h.Set("Content-Type", contentType)
+		if r.Method == http.MethodGet {
+			w.Write(data)
+		}
+		return
+	case "/api/state":
+		if r.Method != http.MethodGet {
+			fail(w, 405, "Нужен запрос GET.")
+			return
+		}
+	case "/api/probe":
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			fail(w, 405, "Нужен запрос GET или POST.")
+			return
+		}
+	case "/api/login", "/api/logout", "/api/guard", "/api/boot", "/api/import", "/api/refresh", "/api/apply", "/api/restore", "/api/probe/stop":
+		if r.Method != http.MethodPost {
+			fail(w, 405, "Нужен запрос POST.")
+			return
+		}
+	default:
+		fail(w, 404, "Страница не найдена.")
+		return
+	}
+
+	cookie := &http.Cookie{Name: sessionCookie, Path: "/api/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode}
+	if existing, err := r.Cookie(sessionCookie); err == nil {
+		cookie.Value = existing.Value
+	}
+	if path != "/api/login" && !p.authorized(cookie.Value) {
+		fail(w, 401, "Войдите в панель заново.")
+		return
+	}
+	var cmd *command
+	if r.Method == http.MethodPost {
+		cmd = readCommand(w, r)
+		if cmd == nil {
+			return
+		}
+	}
+	if path == "/api/login" && !p.login(w, peer.Addr(), cmd.Password, cookie) {
+		return
+	}
+	if path == "/api/logout" {
+		p.auth.Lock()
+		delete(p.sessions, cookie.Value)
+		p.auth.Unlock()
+		cookie.Value = ""
+		cookie.MaxAge = -1
+		http.SetCookie(w, cookie)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !p.operation.TryLock() {
+		fail(w, 423, "Панель выполняет другую операцию. Дождитесь её завершения.")
+		return
+	}
+	if path == "/api/probe" && r.Method == http.MethodGet {
+		snapshot := p.probeSnapshot()
+		p.operation.Unlock()
+		h.Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(snapshot)
+		return
+	}
+	state, status, err := p.handle(r.Context(), strings.TrimPrefix(path, "/api/"), cmd)
+	p.operation.Unlock()
+	if err != nil {
+		fail(w, status, err.Error())
+		return
+	}
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(state)
+}
+
+// The operation lock protects the job pointer and subscription. A worker only
+// needs its own lock, so a stop can wait for Xray without blocking its exit.
+func (p *panel) probeSnapshot() probeStatus {
+	j := p.job
+	if j == nil {
+		return probeStatus{Results: []ProbeResult{}}
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	s := j.status
+	s.Results = slices.Clone(s.Results)
+	return s
+}
+
+func (p *panel) startProbe() {
+	// The request ends once the job starts. Only stop and shutdown cancel it.
+	ctx, cancel := context.WithCancel(context.Background())
+	locations, measure := p.locations, p.measure
+	now := time.Now()
+	j := &probeJob{
+		cancel: cancel, done: make(chan struct{}),
+		status: probeStatus{ID: randomToken(), Running: true, StartedAt: &now, Total: len(locations), Results: []ProbeResult{}},
+	}
+	p.job = j
+	go func() {
+		defer close(j.done)
+		defer cancel()
+		remaining := make(map[string]bool, len(locations))
+		for _, loc := range locations {
+			remaining[loc.ID] = true
+		}
+		err := measure(ctx, locations, func(r ProbeResult) {
+			j.mu.Lock()
+			defer j.mu.Unlock()
+			if ctx.Err() != nil || !remaining[r.ID] {
+				return
+			}
+			switch r.Status {
+			case "ok":
+				if r.MS <= 0 {
+					return
+				}
+			case "failed", "unsupported", "error":
+				r.MS = 0
+			default:
+				return
+			}
+			delete(remaining, r.ID)
+			j.status.Results = append(j.status.Results, r)
+			j.status.Done++
+		})
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		finished := time.Now()
+		j.status.FinishedAt = &finished
+		j.status.Running = false
+		j.status.Stopped = ctx.Err() != nil
+		if err != nil && !j.status.Stopped {
+			switch err {
+			case errProbeStart, errProbeStopped, errProbeConfig:
+				j.status.Error = err.Error()
+			default:
+				j.status.Error = "Не удалось завершить проверку. Повторите попытку."
+			}
+		}
+	}()
+}
+
+func (j *probeJob) stop() {
+	if j != nil {
+		j.cancel()
+		<-j.done
+	}
+}
+
+func (p *panel) handle(ctx context.Context, action string, cmd *command) (dashboard, int, error) {
+	view := p.view()
+	if action == "state" || action == "login" {
+		return view, 200, nil
+	}
+	if cmd.Revision != view.Revision {
+		return view, 409, errors.New("Данные изменились. Проверьте состояние панели и повторите действие.")
+	}
+	if action == "probe/stop" {
+		p.job.stop()
+		view.Probe = p.probeSnapshot()
+		return view, 200, nil
+	}
+	if view.Probe.Running {
+		return view, 423, errors.New("Идёт проверка локаций. Остановите её или дождитесь завершения.")
+	}
+	switch action {
+	case "boot":
+		if cmd.Enabled == nil || !cmd.Confirm {
+			return view, 400, errors.New("Подтвердите изменение политики KeeneticOS.")
+		}
+		p.generation = randomToken()
+		if err := p.config.Guard.SetBoot(*cmd.Enabled); err != nil {
+			switch err {
+			case errBootConfig, errBootDirty, errBootState, errBootSave, errBootRoute, errBootDirect, errBootLocal, errBootNeedsGuard:
+				return view, 422, err
+			}
+			return view, 422, errBootState
+		}
+		updated := p.view()
+		if updated.Guard.BootEnabled != *cmd.Enabled || updated.Guard.BootActive != *cmd.Enabled || updated.Guard.BootError != "" || updated.Guard.Error != "" {
+			return updated, 422, errBootState
+		}
+		return updated, 200, nil
+	case "guard":
+		if cmd.Enabled != nil && !*cmd.Enabled && view.Guard.BootEnabled {
+			return view, 422, errBootFirst
+		}
+		if cmd.Enabled == nil || !cmd.Confirm {
+			return view, 400, errors.New("Подтвердите изменение Kill Switch.")
+		}
+		// A failed operation can leave a saved intent or one family changed.
+		// Invalidate old confirmations even when the request must be retried.
+		p.generation = randomToken()
+		if err := p.config.Guard.Set(*cmd.Enabled); err != nil {
+			// Before the first successful install the dashboard can still be
+			// cleanly off. Explain the failure without echoing system output.
+			switch err {
+			case errGuardState, errGuardDamaged, errGuardBusy, errGuardRCI, errGuardPolicy,
+				errGuardSets, errGuardOrphan, errGuardConflict, errGuardRules:
+				return view, 422, err
+			}
+			return view, 422, errors.New("Не удалось изменить Kill Switch. Проверьте состояние защиты.")
+		}
+		updated := p.view()
+		if updated.Guard.Error != "" || updated.Guard.Active != *cmd.Enabled || updated.Guard.Enabled != *cmd.Enabled {
+			return updated, 422, errors.New("Не удалось подтвердить новое состояние Kill Switch.")
+		}
+		return updated, 200, nil
+	case "probe":
+		if p.closing {
+			return view, 503, errors.New("Панель завершает работу.")
+		}
+		if len(p.locations) == 0 {
+			return view, 400, errors.New("Сначала добавьте подписку.")
+		}
+		p.startProbe()
+	case "import", "refresh":
+		source := cmd.Source
+		if action == "refresh" {
+			if p.source == "" {
+				return view, 400, errors.New("Чтобы обновить список, вставьте данные подписки заново.")
+			}
+			source = p.source
+		}
+		if err := p.importLocations(ctx, source); err != nil {
+			return view, 400, err
+		}
+		p.job = nil
+	case "apply", "restore":
+		var selected *Location
+		if action == "apply" {
+			for i := range p.locations {
+				if p.locations[i].ID == cmd.ID {
+					selected = &p.locations[i]
+					break
+				}
+			}
+			if selected == nil || selected.Reason != "" || len(selected.Outbound) == 0 {
+				return view, 400, errors.New("Выберите доступную локацию.")
+			}
+			if !view.Configured {
+				return view, 422, errors.New("Проверьте активный выход VLESS в конфигурации Xray.")
+			}
+			if slices.Contains(view.Active, selected.ID) {
+				view.Unchanged = true
+				return view, 200, nil
+			}
+		} else if !view.Backup {
+			return view, 400, errors.New("Для этой конфигурации нет резервной копии.")
+		}
+		config, err := p.config.forChange(view.Guard)
+		if err != nil {
+			return view, 422, err
+		}
+		if selected != nil {
+			err = config.Apply(selected.Outbound)
+		} else {
+			err = config.Restore()
+		}
+		if err != nil {
+			return view, 422, err
+		}
+	}
+	p.generation = randomToken()
+	return p.view(), 200, nil
+}
