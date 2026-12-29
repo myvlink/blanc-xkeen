@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import io
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -64,10 +65,20 @@ class Package(unittest.TestCase):
         self.assertEqual(sums.read_text().splitlines(), [
             f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in assets
         ])
+        # The release manifest and the per-ABI decisions inside the installer
+        # must both identify the actual bytes shipped in this build.
+        self.check_installer_hashes(installer.read_text(), packages)
         subprocess.run(["/bin/sh", "-n", installer], check=True)
         for arch, path in packages.items():
             with self.subTest(arch=arch):
                 self.check_package(arch, path.read_bytes())
+
+    def check_installer_hashes(self, script, packages):
+        bindings = re.findall(r"^\s*(\S+)\)\s+sha=([0-9a-f]{64}) bytes=(\d+) kib=\d+ ;;$", script, re.M)
+        self.assertCountEqual(bindings, [
+            (arch, hashlib.sha256(path.read_bytes()).hexdigest(), str(path.stat().st_size))
+            for arch, path in packages.items()
+        ])
 
     def check_package(self, arch, raw):
         outer = self.archive(raw, {

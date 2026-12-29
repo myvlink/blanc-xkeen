@@ -43,6 +43,9 @@ echo "{target} $*" >> "$TEST_ROOT/events"
         self.cert = self.opt / "etc/ssl/cert.pem"
         self.cert.parent.mkdir(parents=True)
         self.cert.write_text("test")
+        self.password = self.opt / "etc/blanc-xkeen/password"
+        self.password.parent.mkdir(parents=True)
+        self.password.write_text("private-test-sentinel")
         self.script = self.root / "install.sh"
         # Сохраняем имена членов tar с префиксом ./opt/.
         source = (self.dist / "install.sh").read_text()
@@ -101,12 +104,19 @@ if os.environ["FAIL"] == "curl":
 
     def run_installer(self, *args, abis=ARM, **env):
         self.events.write_text("")
-        return subprocess.run(["/bin/sh", self.script, *args], cwd=self.root, timeout=10,
+        result = subprocess.run(["/bin/sh", self.script, *args], cwd=self.root, timeout=10,
                               capture_output=True, text=True, env={
                                   "PATH": "/bin:/usr/bin", "TEST_ROOT": str(self.root),
                                   "DIST": str(self.dist), "ABIS": abis, "FAIL": "",
                                   "INSTALLED": "1.5.0-1", **env,
                               })
+        output = result.stdout + result.stderr
+        self.assertNotIn("private-test-sentinel", output)
+        if args or result.returncode:
+            self.assertNotIn(str(self.password), output)
+            self.assertNotIn("password", output.lower())
+            self.assertNotIn("парол", output.lower())
+        return result
 
     def invoke(self, *args, arch="aarch64-3.10", ok=True, **env):
         before = set(self.opt.rglob("*"))
@@ -132,6 +142,15 @@ if os.environ["FAIL"] == "curl":
                     "print-architecture", "download ipk", f"{target} detect", "install ipk",
                     "list-installed blanc-xkeen",
                 ])
+
+    def test_login_hint_only_after_verified_install_and_cleanup(self):
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("url", result.stdout)
+        self.assertIn(f"cat {self.password}", result.stdout)
+        self.assertIn("парол", result.stdout.lower())
+        self.assertIn("password", result.stdout.lower())
+        self.assertEqual(self.password.read_text(), "private-test-sentinel")
 
     def test_check_only_runs_detection(self):
         events = ["print-architecture", "download ipk", "arm64 detect"]

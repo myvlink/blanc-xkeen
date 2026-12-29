@@ -86,3 +86,7 @@ installed=$(opkg list-installed blanc-xkeen) || fail 'Не удалось про
 [ "$installed" = "blanc-xkeen - $version" ] || fail "Не подтверждена установка blanc-xkeen $version."
 cleanup "Пакет blanc-xkeen $version уже установлен."
 printf 'Успешно установлен blanc-xkeen %s (%s).\n' "$version" "$arch"
+printf '%s\n' \
+    'В домашней сети откройте адрес из поля url. Команда ниже покажет пароль панели. Скройте экран от посторонних.' \
+    'On your home network, open the address in the url field. Run this command in private to view the dashboard password.' \
+    'cat /opt/etc/blanc-xkeen/password'
