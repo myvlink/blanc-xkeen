@@ -201,9 +201,18 @@ func maySelectMark(f []string, target uint64, early bool) bool {
 	return target&mask == mark&mask
 }
 
+type bootRouteCheck uint8
+
+const (
+	verifyBlocking bootRouteCheck = iota
+	verifyTransition
+	verifyCleanup
+)
+
 // Check the exact RCI lookup per address family. Once denied, a miss must
 // terminate immediately at the matching blackhole, without a default route.
-func (g *Guard) checkBootRoutes(p routerProfile, locked bool) error {
+func (g *Guard) checkBootRoutes(p routerProfile, check bootRouteCheck) error {
+	locked := check == verifyBlocking
 	target, err := strconv.ParseUint(p.Mark, 16, 32)
 	if err != nil || target == 0 {
 		return errBootRoute
@@ -225,7 +234,7 @@ func (g *Guard) checkBootRoutes(p routerProfile, locked bool) error {
 			if !ok {
 				return errBootRoute
 			}
-			if !maySelectMark(fields, target, lookup < 0 || priority <= lookupPriority) {
+			if !maySelectMark(fields, target, check != verifyCleanup && (lookup < 0 || priority <= lookupPriority)) {
 				continue
 			}
 			switch {
@@ -452,7 +461,7 @@ func (g *Guard) primaryProxyRoute(family string, policyTable uint32, table strin
 
 // S05xkeen only recreates its primary table 111 when the policy has a default
 // WAN. Our lower-priority fallback is local-only, scoped to Home and 0x111.
-func (g *Guard) proxyPlan(family, bridge string, policyTable uint32, want bool) ([][]string, error) {
+func (g *Guard) proxyPlan(family, bridge string, policyTable uint32, want bool, check bootRouteCheck) ([][]string, error) {
 	ip := func(args ...string) (string, error) {
 		return g.run("", "/opt/sbin/ip", append([]string{family}, args...)...)
 	}
@@ -480,7 +489,7 @@ func (g *Guard) proxyPlan(family, bridge string, policyTable uint32, want bool) 
 		}
 		if priority < 110 && !primaryRule && slices.Equal(f[1:], []string{"from", "all", "fwmark", "0x111", "lookup", "111"}) {
 			primaryRule = true
-		} else if priority != 110 && maySelectMark(f, 0x111, priority < 110) {
+		} else if priority != 110 && maySelectMark(f, 0x111, check != verifyCleanup && priority < 110) {
 			return nil, errBootLocal
 		}
 		if priority != 110 && !slices.Contains(f, "43111") {
@@ -531,7 +540,7 @@ func (g *Guard) proxyPlan(family, bridge string, policyTable uint32, want bool) 
 
 // Validate ownership for both families, including the reserved local table,
 // before committing any direct/PPE or UDP rule.
-func (g *Guard) planBoot(saved guardBinding, mark string) (bootPlan, error) {
+func (g *Guard) planBoot(saved guardBinding, mark string, check bootRouteCheck) (bootPlan, error) {
 	var plan bootPlan
 	if mark != "" && !proxySettings(g.xkeen) {
 		return plan, errBootTPROXY
@@ -542,7 +551,7 @@ func (g *Guard) planBoot(saved guardBinding, mark string) (bootPlan, error) {
 		return plan, err
 	}
 	for i, family := range []string{"-4", "-6"} {
-		plan.local[i], err = g.proxyPlan(family, saved.Bridge, [2]uint32{saved.Table4, saved.Table6}[i], mark != "")
+		plan.local[i], err = g.proxyPlan(family, saved.Bridge, [2]uint32{saved.Table4, saved.Table6}[i], mark != "", check)
 		if err != nil {
 			return plan, err
 		}
@@ -560,8 +569,8 @@ func (plan bootPlan) verify() error {
 	return nil
 }
 
-func (g *Guard) bootRuntime(saved guardBinding, mark string, repair bool) error {
-	plan, err := g.planBoot(saved, mark)
+func (g *Guard) bootRuntime(saved guardBinding, mark string, repair bool, check bootRouteCheck) error {
+	plan, err := g.planBoot(saved, mark, check)
 	if err != nil {
 		return err
 	}
@@ -581,7 +590,7 @@ func (g *Guard) bootRuntime(saved guardBinding, mark string, repair bool) error 
 			}
 		}
 	}
-	return g.bootRuntime(saved, mark, false)
+	return g.bootRuntime(saved, mark, false, check)
 }
 
 func (g *Guard) bootStatus(st *GuardStatus, owner bootBinding, err error, p routerProfile, running []string) {
@@ -594,8 +603,8 @@ func (g *Guard) bootStatus(st *GuardStatus, owner bootBinding, err error, p rout
 		case owner.Pending != "" || !g.bootLocked(p, running):
 			err = errBootSave
 		default:
-			if err = g.checkBootRoutes(p, true); err == nil {
-				err = g.bootRuntime(p.guardBinding(), p.Mark, false)
+			if err = g.checkBootRoutes(p, verifyBlocking); err == nil {
+				err = g.bootRuntime(p.guardBinding(), p.Mark, false, verifyBlocking)
 			}
 		}
 	}
@@ -610,10 +619,10 @@ func (g *Guard) ensureLayers(saved guardBinding, p routerProfile, boot bool) err
 	if boot && saved.Mark != p.Mark {
 		// Do not rotate the filter when the new routing target or the
 		// ownership of existing direct rules cannot be established.
-		if err := g.checkBootRoutes(p, true); err != nil {
+		if err := g.checkBootRoutes(p, verifyBlocking); err != nil {
 			return err
 		}
-		if _, err := g.planBoot(saved, p.Mark); err != nil {
+		if _, err := g.planBoot(saved, p.Mark, verifyBlocking); err != nil {
 			return err
 		}
 	}
@@ -622,10 +631,10 @@ func (g *Guard) ensureLayers(saved guardBinding, p routerProfile, boot bool) err
 		return err
 	}
 	if boot {
-		if err = g.checkBootRoutes(p, true); err != nil {
+		if err = g.checkBootRoutes(p, verifyBlocking); err != nil {
 			return err
 		}
-		if err = g.bootRuntime(intent, p.Mark, true); err != nil {
+		if err = g.bootRuntime(intent, p.Mark, true, verifyBlocking); err != nil {
 			return err
 		}
 	}
@@ -679,7 +688,17 @@ func (g *Guard) setBoot(enable bool, expected *routerProfile) error {
 		if owned && owner.Pending == "" && a.locked != b.locked {
 			return errBootSave
 		}
-		if err = g.checkBootRoutes(p, a.locked && enable); err != nil {
+		// When both copies already permit the verified WAN, boot-off
+		// only cleans up owned rules. Earlier main lookups need not be
+		// safe for active protection. Retain all ownership checks.
+		routing := verifyTransition
+		if enable && a.locked {
+			routing = verifyBlocking
+		}
+		if !enable && !a.locked && !b.locked {
+			routing = verifyCleanup
+		}
+		if err = g.checkBootRoutes(p, routing); err != nil {
 			return err
 		}
 		mark := ""
@@ -690,7 +709,7 @@ func (g *Guard) setBoot(enable bool, expected *routerProfile) error {
 		if saved.legacy() {
 			scope = p.guardBinding()
 		}
-		plan, err := g.planBoot(scope, mark)
+		plan, err := g.planBoot(scope, mark, routing)
 		if err != nil {
 			return err
 		}
@@ -727,7 +746,7 @@ func (g *Guard) setBoot(enable bool, expected *routerProfile) error {
 			return errBootState
 		}
 		if enable {
-			if err = g.bootRuntime(intent, mark, true); err != nil {
+			if err = g.bootRuntime(intent, mark, true, routing); err != nil {
 				return err
 			}
 		}
@@ -736,8 +755,12 @@ func (g *Guard) setBoot(enable bool, expected *routerProfile) error {
 			// the live permission change. A retry cannot pick a new target.
 			var last error
 			for range 6 {
-				if _, _, last = g.bootConfigs(p); last != nil {
-					return last
+				current, stored, err := g.bootConfigs(p)
+				if err != nil {
+					return err
+				}
+				if routing == verifyCleanup && (current != a || stored != b) {
+					return errBootDirty
 				}
 				if enable {
 					last = g.ensureLayers(intent, p, true)
@@ -757,7 +780,7 @@ func (g *Guard) setBoot(enable bool, expected *routerProfile) error {
 			return err
 		}
 		if !enable {
-			if err = g.bootRuntime(intent, "", true); err != nil {
+			if err = g.bootRuntime(intent, "", true, routing); err != nil {
 				return err
 			}
 			if fresh := p.guardBinding(); intent != fresh {

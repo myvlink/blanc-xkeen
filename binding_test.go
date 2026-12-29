@@ -112,7 +112,7 @@ func (d *guardDevice) run(stdin, name string, args ...string) (string, error) {
 			if err := write(); err != nil {
 				return "", err
 			}
-			d.rule[i] = ""
+			d.rule[i] = strings.Replace(d.rule[i], "110: from all fwmark 0x111 iif "+d.bridge+" lookup 43111\n", "", 1)
 			return "", nil
 		case "route del local default dev lo table 43111 proto 199":
 			if err := write(); err != nil {
@@ -1201,5 +1201,94 @@ func TestBootAcceptsOnlyConnectedCopiesInPrimary(t *testing.T) {
 			d.cli("ensure", 1)
 			d.noWrites()
 		})
+	}
+}
+
+func TestBootOffAfterManualWANRecovery(t *testing.T) {
+	for _, priority := range []string{"90", "105"} {
+		for _, scenario := range []string{"cleanup", "still locked", "foreign 110", "foreign 43111", "foreign direct", "other policy lookup", "other WAN", "foreign marker"} {
+			t.Run(priority+"/"+scenario, func(t *testing.T) {
+				d := testGuardDevice(t)
+				d.cli("on", 0)
+				permit := d.running
+				d.cli("boot-on", 0)
+				d.writes = nil
+				early := priority + ": from all lookup main\n"
+				if priority == "90" {
+					d.earlier[0] = early
+				} else {
+					d.rule[1] = early + d.rule[1]
+				}
+				d.cli("status", 1)
+				d.cli("ensure", 1)
+				d.noWrites()
+				if scenario != "still locked" {
+					d.startup, d.running = permit, permit
+				}
+				switch scenario {
+				case "foreign 110":
+					d.rule[0] += "110: from all lookup 55111\n"
+				case "foreign 43111":
+					d.route[1] = "default dev ppp0"
+				case "foreign direct":
+					d.mangle[1] = strings.Replace(d.mangle[1], "-i br5", "-i br3", 1)
+				case "other policy lookup":
+					d.mark = "ffba"
+				case "other WAN":
+					d.interfaces = strings.ReplaceAll(d.interfaces, d.wan, "Ethernet1.50")
+				case "foreign marker":
+					writeConfigFile(t, d.g.bootPath(), "Policy0 PPPoE0\n")
+				}
+				d.cli("boot-on", 1)
+				d.noWrites()
+				if scenario != "cleanup" {
+					before := d.marker("boot.enabled")
+					d.cli("boot-off", 1)
+					d.noWrites()
+					if d.marker("boot.enabled") != before {
+						t.Fatal("changed marker on failed preflight")
+					}
+					return
+				}
+				d.cli("boot-off", 0)
+				if d.startup != permit || d.running != permit || d.route != [2]string{} || strings.Contains(strings.Join(d.mangle[:], ""), "BLANC_DIRECT") {
+					t.Fatal("did not safely release the boot protection")
+				}
+				if d.earlier[0]+d.rule[1] != early {
+					t.Fatal("changed unrelated route")
+				}
+				for _, cmd := range d.writes {
+					if strings.HasPrefix(cmd, "/bin/ndmc ") {
+						t.Fatal("changed the already restored WAN", cmd)
+					}
+				}
+				d.cli("off", 0)
+			})
+		}
+	}
+}
+
+func TestBootAbortsCleanupOnRenewedDenial(t *testing.T) {
+	d := testGuardDevice(t)
+	d.cli("on", 0)
+	permit := d.running
+	d.cli("boot-on", 0)
+	deny := d.running
+	d.startup, d.running = permit, permit
+	d.earlier[0] = "90: from all lookup main\n"
+	d.writes = nil
+	pendingReads := 0
+	d.before = func(cmd string) {
+		if cmd == "/bin/ndmc -c show running-config" && strings.Contains(d.marker("boot.enabled"), `"pending":"disable"`) {
+			pendingReads++
+			if pendingReads == 2 {
+				d.startup, d.running = deny, deny
+			}
+		}
+	}
+	d.cli("boot-off", 1)
+	d.noWrites()
+	if pendingReads < 2 || d.running != deny || d.startup != deny || !strings.Contains(d.marker("boot.enabled"), "Policy7") {
+		t.Fatal("cleared a renewed native restriction")
 	}
 }

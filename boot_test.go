@@ -146,7 +146,7 @@ func TestBootRoutes(t *testing.T) {
 			}
 			return "192.168.1.0/24 dev br0 scope link", nil
 		}
-		if (g.checkBootRoutes(trialProfile, true) == nil) != (bad == "") {
+		if (g.checkBootRoutes(trialProfile, verifyBlocking) == nil) != (bad == "") {
 			t.Fatalf("route case %q", bad)
 		}
 	}
@@ -277,7 +277,7 @@ func TestBootLocalRoute(t *testing.T) {
 			return "", nil
 		}
 		local := func(mode string, want, repair bool) error {
-			cmds, err := g.proxyPlan(mode, "br0", 4096, want)
+			cmds, err := g.proxyPlan(mode, "br0", 4096, want, verifyTransition)
 			if err != nil {
 				return err
 			}
