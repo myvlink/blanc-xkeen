@@ -7,6 +7,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -14,7 +15,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.5.0-1"
+VERSION = (ROOT / "VERSION").read_text().strip()
 DIST = ROOT / "dist"
 # EI_CLASS, EI_DATA, e_machine, минимальный набор инструкций Go
 TARGETS = {
@@ -26,6 +27,62 @@ INIT = "./opt/etc/init.d/S96blanc-xkeen"
 EARLY = "./opt/etc/init.d/S04blanc-guard"
 HOOK = "./opt/etc/ndm/netfilter.d/blanc-guard.sh"
 BINARY = "./opt/sbin/blanc-xkeen"
+
+
+class Release(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(tmp.cleanup)
+        self.project = Path(tmp.name)
+        shutil.copytree(ROOT / "packaging", self.project / "packaging")
+        self.dist = self.project / "dist"
+        self.dist.mkdir()
+        self.manifest = self.dist / "SHA256SUMS"
+        self.signature = self.dist / "SHA256SUMS.sig"
+
+    def test_rebuild_uses_version_and_removes_old_signature(self):
+        version = self.project / "VERSION"
+        version.write_text("2.10.3-4\n")
+        stage = self.dist / "stage"
+        stage.mkdir()
+        for target in ("arm64", "mips", "mipsle"):
+            (stage / target).write_text(target)
+        build = [sys.executable, "packaging/ipk.py", stage]
+        subprocess.run(build, cwd=self.project, check=True, capture_output=True)
+        first = self.manifest.read_bytes()
+        self.assertIn(b"blanc-xkeen_2.10.3-4_aarch64-3.10.ipk\n", first)
+        self.signature.write_bytes(b"stale")
+        subprocess.run(build, cwd=self.project, check=True, capture_output=True)
+        self.assertEqual(self.manifest.read_bytes(), first)
+        self.assertFalse(self.signature.exists())
+        for bad in ("2.10.3", "2.10.03-4", "2.10.3-0", "2.10.3-4\nextra", "2147483648.10.3-4"):
+            version.write_text(bad + "\n")
+            result = subprocess.run(build, cwd=self.project, capture_output=True)
+            self.assertNotEqual(result.returncode, 0, bad)
+            self.assertEqual(self.manifest.read_bytes(), first)
+
+    def test_offline_signature_requires_matching_key_and_exact_manifest(self):
+        if not shutil.which("openssl") or not subprocess.check_output(["openssl", "version"]).startswith(b"OpenSSL 3."):
+            self.skipTest("для подписи нужен OpenSSL 3")
+        self.manifest.write_bytes(b"a" * 64 + b"  install.sh\n")
+        signer = self.project / "packaging/sign.sh"
+        self.assertTrue(signer.is_file())
+        for name in ("correct", "other"):
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", name],
+                           cwd=self.project, check=True)
+        subprocess.run(["openssl", "pkey", "-in", "correct", "-pubout", "-out", "release.pub"],
+                       cwd=self.project, check=True)
+        for args in ([], ["other"], ["correct", "other"]):
+            result = subprocess.run([signer, *args], cwd=self.project, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(self.dist.iterdir()), [self.manifest])
+        subprocess.run([signer, "correct"], cwd=self.project, check=True, capture_output=True)
+        self.assertEqual(self.signature.stat().st_size, 64)
+        verify = ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", "release.pub",
+                  "-rawin", "-in", self.manifest, "-sigfile", self.signature]
+        subprocess.run(verify, cwd=self.project, check=True, capture_output=True)
+        self.manifest.write_bytes(self.manifest.read_bytes().rstrip())
+        self.assertNotEqual(subprocess.run(verify, cwd=self.project, capture_output=True).returncode, 0)
 
 
 class Package(unittest.TestCase):
@@ -45,7 +102,7 @@ class Package(unittest.TestCase):
     def test_unexpected_embedded_file_is_rejected(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as staging:
             project = Path(staging)
-            for source in [ROOT / "go.mod", ROOT / "build.sh", *ROOT.glob("*.go")]:
+            for source in [ROOT / "go.mod", ROOT / "build.sh", ROOT / "VERSION", ROOT / "release.pub", *ROOT.glob("*.go")]:
                 shutil.copy(source, project)
             shutil.copytree(ROOT / "web", project / "web")
             shutil.copytree(ROOT / "packaging", project / "packaging")
@@ -119,6 +176,8 @@ class Package(unittest.TestCase):
         self.assertFalse(types & {2, 3})  # PT_DYNAMIC, PT_INTERP
         for asset in ("index.html", "app.js", "style.css", "alps.svg", "mark.svg"):
             self.assertTrue((ROOT / "web" / asset).read_bytes() in elf, f"не встроен web/{asset}")
+        for asset in ("VERSION", "release.pub"):
+            self.assertTrue((ROOT / asset).read_bytes() in elf, f"не встроен {asset}")
         self.assertNotIn(str(ROOT).encode(), elf)
         self.assertNotIn(b"demo-test-only", elf)
 

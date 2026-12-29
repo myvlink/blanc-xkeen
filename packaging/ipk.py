@@ -3,12 +3,18 @@ import gzip
 import hashlib
 import io
 from pathlib import Path
+import re
 import sys
 import tarfile
 
 
 SCRIPTS = Path(__file__).parent
-VERSION = "1.5.0-1"
+VERSION = (SCRIPTS.parent / "VERSION").read_bytes().decode("ascii")
+if VERSION.endswith("\n"):
+    VERSION = VERSION[:-1]
+if (not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*", VERSION)
+        or any(len(n) > 10 or str(int(n)) != n or int(n) >= 2**31 for n in re.split(r"[.-]", VERSION))):
+    raise ValueError("Некорректный номер пакета в VERSION")
 TARGETS = {"aarch64-3.10": "arm64", "mips-3.4": "mips", "mipsel-3.4": "mipsle"}
 
 
@@ -86,6 +92,7 @@ def build(stage):
     sums[script.name] = hashlib.sha256(script.read_bytes()).hexdigest()
     manifest = stage / "SHA256SUMS"
     manifest.write_bytes("".join(f"{digest}  {name}\n" for name, digest in sums.items()).encode())
+    (Path("dist") / "SHA256SUMS.sig").unlink(missing_ok=True)
     for name in [*sums, manifest.name]:
         target = Path("dist") / name
         (stage / name).replace(target)

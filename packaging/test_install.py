@@ -9,8 +9,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 ARM = "arch all 1\narch aarch64-3.10 10\narch aarch64-3.10_kn 11"
-URL = "https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/"
-PREFIX = "blanc-xkeen_1.5.0-1_"
+VERSION = (ROOT / "VERSION").read_text().strip()
+URL = "https://github.com/myvlink/blanc-xkeen/releases/download/v" + VERSION.split("-")[0] + "/"
+PREFIX = f"blanc-xkeen_{VERSION}_"
 
 
 class Installer(unittest.TestCase):
@@ -108,7 +109,7 @@ if os.environ["FAIL"] == "curl":
                               capture_output=True, text=True, env={
                                   "PATH": "/bin:/usr/bin", "TEST_ROOT": str(self.root),
                                   "DIST": str(self.dist), "ABIS": abis, "FAIL": "",
-                                  "INSTALLED": "1.5.0-1", **env,
+                                  "INSTALLED": VERSION, **env,
                               })
         output = result.stdout + result.stderr
         self.assertNotIn("private-test-sentinel", output)

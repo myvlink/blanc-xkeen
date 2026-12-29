@@ -12,12 +12,14 @@ for GOARCH in arm64 mips mipsle; do
     export GOARCH
     # web/* в go:embed захватывает также случайные файлы, например копии настроек.
     assets=$(go list -f '{{range .EmbedFiles}}{{println .}}{{end}}' .)
-    if [ "$assets" != 'web/alps.svg
+    if [ "$assets" != 'VERSION
+release.pub
+web/alps.svg
 web/app.js
 web/index.html
 web/mark.svg
 web/style.css' ]; then
-        echo 'Неожиданный набор встроенных файлов. Проверьте web/ и build.sh.' >&2
+        echo 'Неожиданный набор встроенных файлов. Проверьте VERSION, release.pub, web/ и build.sh.' >&2
         exit 1
     fi
     go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$tmp/$GOARCH" .
