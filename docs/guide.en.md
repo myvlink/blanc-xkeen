@@ -1,10 +1,10 @@
 # blanc-xkeen user and operator guide
 
-[Руководство на русском](guide.md) · [English quick start](../README.en.md) · [Security](../SECURITY.en.md) · [v1.5.0 downloads](https://github.com/myvlink/blanc-xkeen/releases/tag/v1.5.0)
+[Руководство на русском](guide.md) · [English quick start](../README.en.md) · [Security](../SECURITY.en.md) · [v1.6.0 downloads](https://github.com/myvlink/blanc-xkeen/releases/tag/v1.6.0)
 
-**blanc-xkeen 1.5.0-1** adds a local HTTPS dashboard to a Keenetic router that already runs Entware, XKeen and Xray. It manages one VLESS outbound, a subscription catalog, on-demand route measurements and two optional protection settings. The dashboard is in Russian. This guide pairs its labels with English instructions.
+**blanc-xkeen 1.6.0-1** adds a local HTTPS dashboard to a Keenetic router that already runs Entware, XKeen and Xray. It manages one VLESS outbound, a subscription catalog, on-demand route measurements and two optional protection settings. The dashboard is in Russian. This guide pairs its labels with English instructions.
 
-[Installation](#installation) · [Network detection](#network-detection) · [First login](#first-login) · [Controls](#dashboard-controls) · [Measurements](#measurements) · [Protection](#protection) · [Recovery](#recovery) · [Building](#build-from-source)
+[Installation](#installation) · [Network detection](#network-detection) · [First login](#first-login) · [Password](#upgrades-password-and-removal) · [Updates](#dashboard-updates) · [Update recovery](#dashboard-update-recovery) · [Controls](#dashboard-controls) · [Measurements](#measurements) · [Protection](#protection) · [Recovery](#recovery) · [Building](#build-from-source)
 
 ## Before you start
 
@@ -39,45 +39,64 @@ Physical testing covered **read-only network detection on the Keenetic Ultra KN-
 
 ### Quick install
 
-Run this line in the Entware shell. It fetches the script for this release over HTTPS. The shell runs it only if the entire download succeeds.
+Use the same Entware command for a fresh **v1.6.0** installation or a one-time upgrade from v1.5.0 or earlier. There is no dashboard update button in v1.5.0. Before upgrading, wait for ongoing operations to finish and store the old IPK and a copy of `/opt/etc/blanc-xkeen` securely. Leave the existing package installed. The upgrade keeps your login, subscription, outbound backup, key and protection settings. The dashboard restarts.
+
+Both commands below fetch `install.sh` from GitHub over HTTPS and run it as root only after a successful download. To [verify the signed manifest before execution](#inspect-the-installer-or-install-an-ipk-manually), download the release files on your computer first. For installation, run this line.
 
 ```sh
-installer=$(curl -q -fsSL --proto '=https' --cacert /opt/etc/ssl/cert.pem https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/install.sh) && sh -c "$installer"
+installer=$(curl -q -fsSL --proto '=https' --cacert /opt/etc/ssl/cert.pem https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/install.sh) && sh -c "$installer"
 ```
 
 For a compatibility check **without installation**, use this line instead.
 
 ```sh
-installer=$(curl -q -fsSL --proto '=https' --cacert /opt/etc/ssl/cert.pem https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/install.sh) && sh -c "$installer" install.sh --check
+installer=$(curl -q -fsSL --proto '=https' --cacert /opt/etc/ssl/cert.pem https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/install.sh) && sh -c "$installer" install.sh --check
 ```
 
 The script reads `opkg print-architecture`. It ignores architecture-independent entries such as `all` and checks that a Keenetic-specific `_kn` entry agrees with the base architecture. A missing base, unsupported target or conflicting entries stop the installation. Do not force a package for another architecture.
 
 | Entware base | CPU | Download selected by the script |
 | --- | --- | --- |
-| `aarch64-3.10` | ARM64 | [ARM64 IPK](https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/blanc-xkeen_1.5.0-1_aarch64-3.10.ipk) |
-| `mips-3.4` | MIPS, big-endian, soft float | [MIPS IPK](https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/blanc-xkeen_1.5.0-1_mips-3.4.ipk) |
-| `mipsel-3.4` | MIPS, little-endian, soft float | [MIPSel IPK](https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/blanc-xkeen_1.5.0-1_mipsel-3.4.ipk) |
+| `aarch64-3.10` | ARM64 | [ARM64 IPK](https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/blanc-xkeen_1.6.0-1_aarch64-3.10.ipk) |
+| `mips-3.4` | MIPS, big-endian, soft float | [MIPS IPK](https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/blanc-xkeen_1.6.0-1_mips-3.4.ipk) |
+| `mipsel-3.4` | MIPS, little-endian, soft float | [MIPSel IPK](https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/blanc-xkeen_1.6.0-1_mipsel-3.4.ipk) |
 
 The script downloads only the matching package to a private temporary directory. After checking its SHA-256 against the digest embedded in the script, it extracts the CLI and runs `detect`. A home network error stops installation. A policy or provider warning may still allow the dashboard to start. Read the result before enabling protection.
 
 The `--check` path does not call `opkg install`, start the service or change the firewall. The regular path calls `opkg install` and checks the installed version. A cleanup warning can occur after a successful install. Check the installed version and service before trying again.
 
-After successful installation, the script points you to the `url` field and shows a separate command for reading the password privately. The installer does not print the password. A successful `--check` verifies package selection and the home network. You still need to verify Xray startup, firewall support and actual VPN connectivity separately.
+After installation, look for version `1.6.0-1` and the address in the `url` field. On a new installation the installer shows a command to retrieve the one-time code. It prints neither the code nor the password. An existing installation keeps the same dashboard password. [Continue to first login](#first-login).
+
+A successful `--check` verifies package selection and the home network. You still need to verify Xray startup, firewall support and actual VPN connectivity separately.
 
 ### Inspect the installer or install an IPK manually
 
-If you prefer to review the script first, download [install.sh](https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/install.sh) and [SHA256SUMS](https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/SHA256SUMS). Compare the installer digest with the published release and inspect the script before running it. The manifest covers three IPKs and the script. To check just one file, match its exact name.
+On a **trusted computer with OpenSSL 3**, download [SHA256SUMS](https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/SHA256SUMS), [SHA256SUMS.sig](https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/SHA256SUMS.sig) and the release file you plan to use. Obtain [release.pub](../release.pub) from a trusted copy of the project. In the directory containing the files, calculate the SHA-256 digest of the public key file in PEM format.
 
 ```sh
-sha256sum install.sh
+openssl dgst -sha256 release.pub
+```
+
+The expected SHA-256 of `release.pub` is `1baf6d69de196551ee9b962ee1a341d5e38b02fa8e25bb34b991994636a16800`. Confirm it with an independently trusted source or a previously saved copy. If an attacker replaces both a key and its fingerprint at the same source, comparing the two cannot detect the substitution. Once you have a match, verify the Ed25519 signature of the exact bytes of `SHA256SUMS`, keeping line endings intact.
+
+```sh
+openssl pkeyutl -verify -rawin -pubin -inkey release.pub \
+  -in SHA256SUMS -sigfile SHA256SUMS.sig
+```
+
+Continue only if verification succeeds. The signed list covers three IPKs and [install.sh](https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/install.sh). If you want to run the installer, compare its SHA-256 digest with the signed value.
+
+```sh
+openssl dgst -sha256 install.sh
 awk '$2 == "install.sh" {print $1}' SHA256SUMS
 ```
 
-For an offline install, use the table above and transfer the matching IPK to a private directory on the router. The following example is for **ARM64 only**. Substitute the filename matching your base architecture. Run it in the directory containing the package and the manifest. The two digests must match before installation.
+Stop if the entry is missing, duplicated or different. After verification, transfer the inspected script to a private directory on the router and run `sh ./install.sh --check` or `sh ./install.sh` there. The script still fetches its IPK from GitHub.
+
+For an offline install, use the table above and transfer the matching IPK and the verified `SHA256SUMS` over a trusted connection to a private directory on the router. The following example is for **ARM64 only**. Substitute the filename matching your base architecture. Run it in the directory containing the package and the manifest. Require one entry with the exact filename and a matching digest before installation.
 
 ```sh
-file=blanc-xkeen_1.5.0-1_aarch64-3.10.ipk
+file=blanc-xkeen_1.6.0-1_aarch64-3.10.ipk
 sha256sum "$file"
 awk -v name="$file" '$2 == name {print $1}' SHA256SUMS
 ```
@@ -91,7 +110,7 @@ opkg list-installed blanc-xkeen
 /opt/sbin/blanc-xkeen detect
 ```
 
-Manual installation bypasses the script's preflight. Verify the network before relying on the dashboard. First installation keeps the current Xray configuration and leaves both protection switches off.
+Check for `blanc-xkeen - 1.6.0-1` and a running service. Manual installation bypasses the script's preflight. Verify the network before relying on the dashboard. First installation keeps the current Xray configuration and leaves both protection switches off.
 
 ## Network detection
 
@@ -135,7 +154,7 @@ An example with **synthetic** values follows. Your actual numbers and interface 
 
 The detector matches one private, non-global `Home` bridge to a local Linux address and mask. The subnet must fit within an RFC 1918 range. Overlapping segments and ambiguous addresses cause an error. If the LAN is still starting, the service retries. If the address, prefix or bridge changes after startup, the open panel blocks changes. After an intentional Home change, wait for any operation to finish, run `/opt/etc/init.d/S96blanc-xkeen restart`, run `detect` again and open the displayed address. A new IP requires [certificate verification](#first-login).
 
-On a first manual IPK install, the service creates a private state directory while it waits for Home. It creates the password and certificate once it can bind to the Home address.
+On a first manual IPK install, the service creates a private state directory while it waits for Home. It creates the one-time code and certificate once it can bind to the Home address.
 
 The detector reads a simple literal `name_policy` setting at the start of `S05xkeen` without executing the script. If no setting is present, the default name is `Xkeen`. A calculated name or ambiguous assignment can prevent detection. The primary policy must match a unique description with a valid, unique mark and routing tables.
 
@@ -164,19 +183,56 @@ ssh "root@$router" 'cat /opt/etc/blanc-xkeen/cert.pem' |
 
 Compare the **entire** SHA-256 fingerprint with the browser's certificate details before making an exception for this dashboard. The certificate is self-signed and lasts 800 days including a one-day allowance for clock differences. At service start, a changed address, an incompatible certificate or 30 days or less of validity remaining can cause renewal. Check the new fingerprint on each device. Avoid changing global TLS verification settings.
 
-In **Entware**, read the dashboard password in private. The following command prints it to the screen.
+Never enter a code or password over HTTP. There is one dashboard password with no username. KeeneticOS, Entware SSH and VPN credentials are separate and stay unchanged.
 
-```sh
-cat /opt/etc/blanc-xkeen/password
-```
+### Fresh installation
 
-Use the dashboard password, which is separate from the router administrator and SSH credentials. Click **Войти**. After five incorrect attempts from an IP, wait a minute. Sessions last up to 12 hours and are cleared by a panel restart.
+1. Wait for [**Создайте пароль панели** (Create a dashboard password)](setup.png). In a trusted Entware SSH session, run the command below. **Скопировать команду** (Copy command) copies just the command. If the browser blocks clipboard access, select the command manually. Keep your terminal screen private.
+
+   ```sh
+   cat /opt/etc/blanc-xkeen/setup-code
+   ```
+
+2. Paste the output into **Одноразовый код** (One-time code). It remains valid across restarts until you set a password. It can only be used for setup. There is no default password.
+3. Fill in **Новый пароль** (New password) and **Повторите новый пароль** (Repeat new password). Choose a password of 15–128 Unicode characters (code points) that differs from the code. Case and spaces at either end count. Control characters and whitespace-only passwords are rejected. Save your password in a password manager.
+4. Click **Создать пароль** (Create password). **Пароль создан. Войдите в панель с новым паролем.** confirms setup. The code is now invalid. On **Вход в панель** (Sign in to the dashboard), enter your new password under **Пароль панели** (Dashboard password) and click **Войти** (Sign in). If the response was lost, reload and try signing in with the new password.
+
+### After an upgrade
+
+With existing credentials you go straight to **Вход в панель** (Sign in). Use your previous password, including a password generated by v1.5.0. No setup code is needed. If you have forgotten the password, follow [SSH access recovery](#recover-dashboard-access-over-ssh).
+
+After five failures from one IP within a minute, wait a minute. This limit is shared by sign-in, setup code and current password checks. Sessions last up to 12 hours. **Выйти** (Sign out) ends the current session. Dashboard restarts and successful password changes end all sessions.
+
+## Dashboard updates
+
+This feature is available from v1.6.0 onward. Older versions need a [one-time SSH upgrade](#quick-install). No subscription is required. **Обновить** (Refresh) in the locations list fetches the saved subscription. **Вернуть из копии** (Restore from backup) applies to the Xray outbound.
+
+1. Sign in and find **Версия панели** (Dashboard version) below **Сеть роутера** (Router network). It shows `1.6.0-1` for v1.6.0. If measurements are running, click **Остановить** (Stop) or wait for completion. Finish other operations and check that the Home network is verified.
+2. Click **Проверить обновления** (Check for updates). Only this action asks GitHub for the latest stable release of [myvlink/blanc-xkeen](https://github.com/myvlink/blanc-xkeen/releases). There are no background checks or automatic installs. If the release is the same or older, **Установлена последняя версия.** means you are up to date.
+3. When a verified release is available, click **Установить …** (Install …) with its version number. In **Обновить панель?** (Update the dashboard?), review the current and target versions. **Отмена** (Cancel) closes the dialog without installing. Confirm with **Установить** (Install). The offer expires ten minutes after the check. Changes to dashboard data or a new check in any tab invalidate the old offer.
+4. Wait for the dashboard to restart. Changes are temporarily unavailable. Keep power and storage connected and avoid running `opkg` in parallel. Closing the tab or signing out does not cancel an accepted install.
+5. Sign in with the same password. Check **Панель обновлена до …** (Dashboard updated to …) and match the running version to the chosen target. Check your previous location and click **Проверить статус** (Check status) to review both protection layers. If the outcome is unclear, [inspect it over SSH](#dashboard-update-recovery).
+
+### Checks and backups
+
+The dashboard checks the Entware architecture, installed package version and `ca-bundle`. For a newer stable `vX.Y.Z` tag, it requires exactly one matching IPK, verifies the Ed25519 signature of `SHA256SUMS` and compares the IPK digest with GitHub metadata. Drafts and prereleases are excluded. No package download occurs before confirmation. [What GitHub can see](../SECURITY.en.md#update-trust-and-privacy).
+
+After confirmation, the installer downloads one IPK and checks its size, SHA-256, contents and executable architecture. It rechecks free space on `/opt`, the Home network and the installed version. A failure before `opkg install` leaves the current service running. A GitHub outage does not prevent local dashboard use.
+
+Before replacing the package, the dashboard saves a local `rollback.ipk` and a `state` directory under `/opt/var/blanc-xkeen-update/backup`. The state copy includes login data, TLS key and certificate, plus the subscription, protection markers and `04_outbounds-*.bak` files when present. These are **private files** for this router only. The next install may replace the backup. Keep a separate, protected settings backup. Make your own backup before installing from SSH.
+
+Only `blanc-xkeen` is upgraded. The subscription, password, working Xray configuration, provider selection and protection settings stay in place. The installer leaves XKeen running and does not upgrade firmware or other packages. On startup the dashboard rechecks enabled protection. In-memory measurements and sessions are cleared. Success requires the correct `opkg` version, a running service and a successful local HTTPS check.
 
 ## Dashboard controls
 
 | Russian label | Action |
 | --- | --- |
+| **Создать пароль** | Create the initial password with a one-time code from SSH. |
 | **Войти** / **Выйти** | Sign in / sign out. |
+| **Сменить пароль** / **Сохранить пароль** | Change the dashboard password / save it and end all sessions. |
+| **Версия панели** / **Проверить обновления** | Running dashboard version / check GitHub for a newer stable release. |
+| **Установить …** / **Установить** | Review the proposed version / confirm the dashboard update. |
+| **Проверить состояние** | Read local update status again after a timeout. |
 | **Сеть роутера** / **Проверить статус** | Router network / check the detected settings and protection status again. |
 | **Home · мост** / **Политика** / **Метка** | Home IPv4 address, prefix and Linux bridge / policy name and ID / hexadecimal connection mark. |
 | **Таблицы IPv4 / IPv6** / **Провайдер** / **Entware** | IPv4 and IPv6 routing tables / provider interface / installed build architecture. |
@@ -210,7 +266,7 @@ Select a location, review the confirmation and click **Переключить**.
 
 ## Measurements
 
-**Проверить все** covers the whole catalog even when search is active. The router starts a separate temporary Xray and performs one HTTPS request per supported profile to `https://cp.cloudflare.com/cdn-cgi/trace`. The working Xray configuration does not change. Up to four requests run concurrently, with groups of up to 64 profiles. One job is shared across sessions. Signing out or closing a tab does not stop it. Stop the check or wait for it to finish before changing protection, the subscription or the active location.
+**Проверить все** covers the whole catalog even when search is active. The router starts a separate temporary Xray and performs one HTTPS request per supported profile to `https://cp.cloudflare.com/cdn-cgi/trace`. The working Xray configuration does not change. Up to four requests run concurrently, with groups of up to 64 profiles. One job is shared across sessions. Signing out or closing a tab does not stop it. Stop the check or wait for it to finish before changing protection, the subscription, the active location or the password, or checking for and installing dashboard updates.
 
 The elapsed time includes connection setup and TLS through receipt of the response headers. DNS preparation for a VPN server has a separate three-second timeout. The test Xray has up to five seconds to start for each group. Each HTTPS request has up to six seconds. A time in milliseconds does not measure throughput or ICMP latency.
 
@@ -330,14 +386,67 @@ After both steps, `enabled` and `active` should be false with no errors. Stop if
 
 If Entware is unavailable and ordinary internet access is essential, use the **Keenetic web interface** from your LAN. Restore the original provider connection for the affected policy only and save the change. This lifts the boot restriction. After storage recovery, run `detect` and `guard status`. When the same policy already permits the original WAN in both running and startup configurations, `guard boot-off` checks ownership and cleans up the remaining boot rules without rewriting that permission. The regular Kill Switch stays enabled. To restore the restriction instead, verify the channel and explicitly run `guard boot-on`. Resolve any differences between the running and startup configurations before continuing.
 
+## Dashboard update recovery
+
+**If the connection drops**, wait. The browser reads the installation status from the router. After four minutes, **Проверить состояние** (Check installation status) retries only that local read. This timeout does not stop the installer. A service restart requires another login. Neither a disconnect nor a returning login screen proves the update succeeded.
+
+**Diagnose first.** Before another install, service stop or rollback, make sure the installer and `opkg` have finished. Use `ps` over Entware SSH to inspect running processes. If you see `blanc-xkeen update-worker` or an active `opkg` operation, or are unsure, wait for completion. Do not kill the processes. Then run the following checks.
+
+```sh
+/opt/bin/opkg list-installed blanc-xkeen
+/opt/etc/init.d/S96blanc-xkeen status
+cat /opt/var/blanc-xkeen-update/status.json
+/opt/sbin/blanc-xkeen detect
+```
+
+Compare the installed version to `target` in `status.json`. The `result` field records `installing`, `updated` or `failed`. An interruption can leave `installing` on disk. The file may be absent before the first dashboard install attempt. Open the detected `url` over HTTPS, verify the certificate and check the version after signing in. If the intended version works, no rollback is needed. If startup failed, check the network, storage and access files. Once resolved, start a stopped service with `/opt/etc/init.d/S96blanc-xkeen start`.
+
+### Return to a compatible version
+
+**There is no automatic rollback.** If you need to return to a compatible previous version (v1.6.0 or newer), preserve current state and check the backup's origin. The router builds `/opt/var/blanc-xkeen-update/backup/rollback.ipk` from local files before replacement. It carries no release signature. Use only an intact copy from this router. A power loss during backup replacement may leave the older copy in `/opt/var/blanc-xkeen-update/previous`. Preserve it until you establish the version and file integrity. Never install an unknown package.
+
+Only for a trusted `backup/rollback.ipk`, run the following in Entware. Leave the existing package installed.
+
+```sh
+/opt/bin/opkg --force-downgrade install /opt/var/blanc-xkeen-update/backup/rollback.ipk
+```
+
+After successful completion, check the version, service, address and both protection layers.
+
+```sh
+/opt/bin/opkg list-installed blanc-xkeen
+/opt/etc/init.d/S96blanc-xkeen status
+/opt/sbin/blanc-xkeen detect
+/opt/sbin/blanc-xkeen guard status
+```
+
+Open the dashboard and check sign-in, subscription and current location. Installing `rollback.ipk` replaces the program. It does not automatically copy `backup/state` back. To recover a lost file, stop the service, verify the paths and restore only the required regular file to `/opt/etc/blanc-xkeen` with root ownership and mode `0600`. Restore the key and certificate together. Restoring `password` can reactivate an older credential. Avoid overwriting changed protection markers or subscriptions. Start the service and check again.
+
+### Return to v1.5.0
+
+Versions before v1.6.0 cannot read the owner-created password verifier. To return to v1.5.0 you need a trusted saved IPK of that version for your architecture. Privately back up all settings, including `password`. If you set your own password, follow **step 1 only** of [SSH access recovery](#recover-dashboard-access-over-ssh). Wait for `OK` and leave the service stopped until the older package is installed. If you still use the password generated by v1.5.0, leave the credential file in place.
+
+In the directory containing the trusted older IPK, set `legacy_ipk` to its exact filename. For ARM64 only, the example is `legacy_ipk=blanc-xkeen_1.5.0-1_aarch64-3.10.ipk`.
+
+```sh
+/opt/bin/opkg --force-downgrade install "./${legacy_ipk:?}"
+```
+
+Check the installed version and service again. Only after confirming v1.5.0 and only if you moved the credentials aside, read the newly generated password with `cat /opt/etc/blanc-xkeen/password` in a trusted, private Entware SSH session. Skip this step for normal upgrades and v1.6.0 recovery.
+
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
+| No setup code | Make sure installation finished, Home is ready and the setup form has appeared. `--check` does not create a code. The sign-in screen means a password already exists. |
+| Expired offer | Wait for other operations to finish. Check for updates again and review both versions. |
+| GitHub unavailable or rate-limited | Check time, DNS, `ca-bundle` and HTTPS access to `api.github.com`, `github.com` and `release-assets.githubusercontent.com` from the router. For a rate limit, try again later. Keep TLS verification enabled. |
+| Signature, package or version unverified | Stop. Check `opkg list-installed blanc-xkeen`, `opkg print-architecture` and that the files belong to one stable release. Never force an unverified package. |
+| Storage or backup error | Check `df -h /opt`, storage health, ownership and permissions. Links, unsafe files, more than 64 directory entries or more than 16 MiB of state to copy will block the backup. Preserve private copies first. |
 | No URL or Home error | Check RCI availability, the private Home bridge, the local IPv4 address, mask and overlapping networks. The panel waits for a safe bind address. |
 | No matching architecture | Read `opkg print-architecture`. Do not infer endianness from the model name or force an incompatible IPK. |
 | Checksum mismatch | Stop. Get a fresh installer and package from the same release. Keep TLS verification enabled. |
-| Safari shows “Client sent an HTTP request to an HTTPS server” | Open the exact HTTPS URL. If Safari switches to HTTP again, check the time, TLS certificate, fingerprint and local certificate trust. Do not enter a password on HTTP. |
+| Safari shows “Client sent an HTTP request to an HTTPS server” | Open the exact HTTPS URL. If Safari switches to HTTP again, check the time, TLS certificate, fingerprint and local certificate trust. Never enter a code or password over HTTP. |
 | Policy or WAN warning | Check the primary `name_policy` value, duplicate labels or marks, multiple providers, conflicting default routes and the policy's saved permissions. |
 | **Конфигурация недоступна** | Confirm that `04_outbounds.json` has exactly one supported VLESS outbound. |
 | Import failed | Check the personal URL, subscription validity, router DNS, date and `/opt/etc/ssl/cert.pem`. A failed refresh preserves the previous catalog. |
@@ -347,22 +456,58 @@ If Entware is unavailable and ordinary internet access is essential, use the **K
 
 ## Upgrades, password and removal
 
-Use the regular installer to upgrade. Retain your current package and a secure backup first. The panel normally preserves its password, private key, subscription, backup and compatible same-IP certificate. Existing protection choices are rechecked. A change of address or certificate can require new trust verification.
+Use the [dashboard update controls](#dashboard-updates) from v1.6.0 onward. Older installations use the [one-time SSH upgrade](#quick-install). Keep backups of your previous package and private settings on encrypted storage. A change of address or certificate may require new trust verification.
 
-The data directory `/opt/etc/blanc-xkeen` contains private settings. Keep backups on encrypted storage. To rotate the password, wait for operations to finish and run the complete block **in Entware**. It intentionally keeps a copy of the previous password and prints the new one.
+### Change the password
+
+1. Sign in with your current password. Wait for measurements, updates and other dashboard operations to finish. No internet connection is required for the change.
+2. Click **Сменить пароль** (Change password) at the top of the dashboard. On narrow screens, look for the key icon next to **Выйти** (Sign out).
+3. Enter **Текущий пароль** (Current password), **Новый пароль** (New password) and **Повторите новый пароль** (Repeat new password). The [setup rules](#fresh-installation) apply. Choose a password different from the current one. Before submitting, use **Отмена** (Cancel) or Esc to close the dialog without changes.
+4. Click **Сохранить пароль** (Save password). **Пароль изменён. Все сеансы завершены. Войдите с новым паролем.** confirms the change and ends all sessions. Sign in again on each device. If the response was lost, reload and try signing in with the new password before attempting another change.
+
+Once you choose a password, `/opt/etc/blanc-xkeen/password` holds a salted verifier. You cannot sign in with it or read your password from it. A password generated by an older version stays readable on disk until changed. Keep all credential files and their backups private.
+
+### Recover dashboard access over SSH
+
+If you forgot the password, use a trusted Entware SSH session as root. Make sure package installation and dashboard operations have finished. Back up `/opt/etc/blanc-xkeen` privately. Confirm root ownership, directory mode `0700` and file mode `0600`. Investigate damaged files or links first.
+
+**Step 1.** Stop the dashboard and move the credential file to `password.previous`. This also sets aside any leftover setup code. Existing copies are preserved.
 
 ```sh
-cd /opt/etc/blanc-xkeen &&
-  test ! -e password.previous &&
-  /opt/etc/init.d/S96blanc-xkeen stop &&
-  mv password password.previous &&
-  /opt/etc/init.d/S96blanc-xkeen start &&
-  /opt/etc/init.d/S96blanc-xkeen status &&
-  test -s password &&
-  cat password
+(
+    set -eu
+    umask 077
+    state=/opt/etc/blanc-xkeen
+    [ ! -L "$state" ]
+    cd "$state"
+    [ -f password ]
+    [ ! -L password ]
+    [ ! -e password.previous ]
+    [ ! -L password.previous ]
+    [ ! -L setup-code ]
+    [ ! -e setup-code.previous ]
+    [ ! -L setup-code.previous ]
+    /opt/etc/init.d/S96blanc-xkeen stop
+    if [ -e setup-code ]; then
+        [ -f setup-code ]
+        mv setup-code setup-code.previous
+    fi
+    mv password password.previous
+    echo OK
+)
 ```
 
-If `password.previous` already exists, investigate the previous rotation before proceeding. If the new file has not appeared, wait for the login page and read the file again. After signing in successfully, remove only the old file with `rm /opt/etc/blanc-xkeen/password.previous`.
+Proceed only if the block prints `OK`. If it fails, check the cause and service status. Do not overwrite previous copies. If the dashboard stopped, resolve the error or return the original files to their vacant locations before starting it.
+
+**Step 2.** To reset access on v1.6.0 or later, start the dashboard.
+
+```sh
+/opt/etc/init.d/S96blanc-xkeen start
+```
+
+Wait for Home, get a fresh code with `cat /opt/etc/blanc-xkeen/setup-code` and complete [first-time setup](#fresh-installation). Only after a successful login, remove any unneeded `password.previous` and `setup-code.previous` from the private directory. If the code was exposed **before** setup and `password` is absent, stop the service, move only `setup-code` to a private location under an unused name and start the service to generate a new code.
+
+### Removal
 
 To uninstall, turn off boot protection and then the regular Kill Switch. Verify the status before removal. Once the checks are clean, run the following in Entware.
 
@@ -370,11 +515,13 @@ To uninstall, turn off boot protection and then the regular Kill Switch. Verify 
 opkg remove blanc-xkeen
 ```
 
-Uninstalling removes the service, its init scripts and the netfilter hook. The current Xray outbound and private panel data can remain. Keep or securely dispose of these according to your backup requirements. Never attach them to a public issue.
+Uninstalling removes the service, its init scripts and the netfilter hook. The current Xray outbound remains. `/opt/etc/blanc-xkeen` can retain credentials, the TLS key and certificate, subscription and `04_outbounds-*.bak` copies. `/opt/var/blanc-xkeen-update` can retain installation status and a private recovery copy. A reinstall that finds `password` keeps your old access.
+
+Only after removal and completion of all update processes, review both directories with `ls -la`. If you no longer need those copies, `rm -ri /opt/etc/blanc-xkeen` and `rm -ri /opt/var/blanc-xkeen-update` request confirmation before deletion. You will lose the ability to restore from those copies. Never attach them to a public issue.
 
 ## Build from source
 
-Use Go 1.26.12, Python 3.8 or later and Node.js with `node --test`. Run the following commands from the repository root on a development machine. The scripts use the local Go toolchain.
+Use Go 1.26.12, Python 3.8 or later, Node.js with `node --test` and OpenSSL 3 for signature tests. Run the following commands from the repository root on a development machine. The scripts use the local Go toolchain.
 
 ```sh
 go test -count=1 -race ./...
@@ -388,4 +535,18 @@ python3 -m unittest discover -s packaging -v
 
 The build produces three static Linux packages, the release-specific installer and `SHA256SUMS` in `dist/`. Keep the installer and packages from the same build together. The automated test suite uses fixtures and temporary directories. Test on a compatible router before relying on a new hardware combination.
 
-[Quick start](../README.en.md) · [Security](../SECURITY.en.md) · [MIT](../LICENSE) · [Go license notice](GO-NOTICE.txt)
+### Release signing for maintainers
+
+Set `VERSION` to the Entware version `X.Y.Z-N`. For this release `1.6.0-1` maps to tag `v1.6.0`. Increase `X.Y.Z` and publish a new stable `vX.Y.Z` tag for the next dashboard update. Changing only the packaging revision from `-1` to `-2` under the same tag will not trigger an update offer.
+
+After building on the release machine with OpenSSL 3, set `RELEASE_KEY` to the path of the existing Ed25519 private key matching `release.pub`. Keep it outside the repository and `dist/`. Never publish it or transfer it to a router. Installed dashboards trust the embedded public key. Do not generate a replacement pair for routine updates.
+
+```sh
+./packaging/sign.sh "$RELEASE_KEY"
+openssl pkeyutl -verify -rawin -pubin -inkey release.pub \
+  -in dist/SHA256SUMS -sigfile dist/SHA256SUMS.sig
+```
+
+The script signs the exact bytes of `dist/SHA256SUMS` and verifies the signature before saving it. Rebuilding removes the old signature. Publish only the four files in the current manifest (three IPKs and `install.sh`), `SHA256SUMS` and the 64-byte binary `SHA256SUMS.sig`. The router needs no extra OpenSSL installation to verify dashboard updates.
+
+[Quick start](../README.en.md) · [Руководство](guide.md) · [Security](../SECURITY.en.md) · [MIT](../LICENSE) · [Go license notice](GO-NOTICE.txt)

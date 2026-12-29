@@ -1,6 +1,6 @@
 # blanc-xkeen
 
-[Русский](README.md) · **English** · [User and operator guide](docs/guide.en.md) · [Release v1.5.0](https://github.com/myvlink/blanc-xkeen/releases/tag/v1.5.0)
+[Русский](README.md) · **English** · [English guide](docs/guide.en.md) · [Руководство](docs/guide.md) · [Release v1.6.0](https://github.com/myvlink/blanc-xkeen/releases/tag/v1.6.0)
 
 A local HTTPS dashboard for Keenetic routers running Entware, XKeen and Xray. Import a BlancVPN subscription, compare connection times and exit IPs, then confirm the location you want. Installing the package or refreshing the list keeps your current VPN location.
 
@@ -8,35 +8,47 @@ The package targets **KeeneticOS**. It relies on the router’s local RCI servic
 
 ## One-command installation
 
-Run the following as root in the **Entware SSH shell on your router**. You need working XKeen and Xray installations, `curl`, `ca-bundle` and a [compatible configuration](#compatibility). Back up your settings first. This command downloads and runs the installer for this release.
+Run the following as root in the **Entware SSH shell on your router**. You need working XKeen and Xray installations, `curl`, `ca-bundle` and a [compatible configuration](#compatibility). Back up your settings first. This command downloads the v1.6.0 installer over HTTPS and runs it.
+
+**Upgrading from v1.5.0 or earlier?** Wait for any dashboard operations to finish, then use the same command once. Leave the existing package in place. The dashboard restarts with your current password and settings.
 
 ```sh
-installer=$(curl -q -fsSL --proto '=https' --cacert /opt/etc/ssl/cert.pem https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/install.sh) && sh -c "$installer"
+installer=$(curl -q -fsSL --proto '=https' --cacert /opt/etc/ssl/cert.pem https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/install.sh) && sh -c "$installer"
 ```
 
 **Check compatibility without installing** by running this command instead.
 
 ```sh
-installer=$(curl -q -fsSL --proto '=https' --cacert /opt/etc/ssl/cert.pem https://github.com/myvlink/blanc-xkeen/releases/download/v1.5.0/install.sh) && sh -c "$installer" install.sh --check
+installer=$(curl -q -fsSL --proto '=https' --cacert /opt/etc/ssl/cert.pem https://github.com/myvlink/blanc-xkeen/releases/download/v1.6.0/install.sh) && sh -c "$installer" install.sh --check
 ```
 
-The installer reads `opkg print-architecture`, downloads one matching IPK and verifies its SHA-256 digest before running it. Open the `url` printed by the installer, typically `https://<home-IP>:9443`. The check uses temporary files on `/opt` and cleans them up. It checks the package and home network. Verify firewall protection and VPN connectivity separately. [Manual downloads and checksums](https://github.com/myvlink/blanc-xkeen/releases/tag/v1.5.0) are also available.
+The installer reads `opkg print-architecture`, downloads one matching IPK and verifies its SHA-256 against the digest in the script. Both commands run downloaded code and check your home network. The `--check` option cleans up its temporary files on `/opt` without installing. Check firewall protection and VPN connectivity separately. To [verify the signature before running any code](docs/guide.en.md#inspect-the-installer-or-install-an-ipk-manually), download the [release files](https://github.com/myvlink/blanc-xkeen/releases/tag/v1.6.0) on your computer.
 
 ## First login
 
-From your home network, open the URL and [verify the self-signed certificate](docs/guide.en.md#first-login). To see the detected settings again, run `/opt/sbin/blanc-xkeen detect` on the router.
+On your home network, open the `url` printed by the installer, typically `https://<home-IP>:9443`. Run `/opt/sbin/blanc-xkeen detect` in Entware to see it again. [Verify the certificate fingerprint](docs/guide.en.md#first-login) before entering any credentials. The interface is in Russian.
 
-This command displays the **dashboard password** on screen. Keep it private.
+**On a new installation**, the [**Создайте пароль панели** (Create dashboard password) screen](docs/setup.png) opens. Read the one-time code in a trusted Entware SSH session. Keep your screen private.
 
 ```sh
-cat /opt/etc/blanc-xkeen/password
+cat /opt/etc/blanc-xkeen/setup-code
 ```
 
-The interface is in Russian. Click **Войти** (Sign in). The subscription form opens automatically on first use. To replace an existing list, click **Подписка** (Subscription). Paste a personal HTTPS subscription link, Base64 or a list of VLESS links and click **Загрузить локации** (Load locations). Choose **Проверить все** (Check all) and sort by **Задержка ↑** (Lowest latency first). [See the control reference](docs/guide.en.md#dashboard-controls).
+Paste the result into **Одноразовый код** (One-time code), enter a password of 15–128 characters twice and click **Создать пароль** (Create password). Leading and trailing spaces count. Then enter your new password and click **Войти** (Sign in).
 
-![Dashboard with a sample list of locations and Berlin selected](docs/panel.png)
+**After an upgrade**, sign in with your existing dashboard password. Use **Сменить пароль** (Change password), the key icon at the top, to change it. [Password changes and recovery](docs/guide.en.md#upgrades-password-and-removal).
+
+The subscription form opens automatically on first use. Paste a personal HTTPS subscription link, Base64 or a list of VLESS links and click **Загрузить локации** (Load locations). To replace an existing list, open **Подписка** (Subscription). Choose **Проверить все** (Check all) and sort by **Задержка ↑** (Lowest latency first). [See the control reference](docs/guide.en.md#dashboard-controls).
+
+![Dashboard with a sample list of locations](docs/panel.png)
 
 *Demo data. The package contains no VPN subscription, account credentials or connection keys.*
+
+## Dashboard updates
+
+Starting with v1.6.0, **Версия панели** (Dashboard version) below **Сеть роутера** (Router network) shows the running version, `1.6.0-1` for this release. Click **Проверить обновления** (Check for updates). There are no background checks. If a newer signed stable release is available, click **Установить …** (Install …), review both versions and confirm with **Установить** (Install). The dashboard makes a local backup before replacing the package. Sign in again after the restart to check the result. **Обновить** (Refresh) in the locations section only refreshes the subscription.
+
+[Checks and backups](docs/guide.en.md#dashboard-updates) · [Recovery after an interrupted update](docs/guide.en.md#dashboard-update-recovery)
 
 ## Compatibility
 
