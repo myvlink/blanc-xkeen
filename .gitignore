@@ -17,6 +17,8 @@ __pycache__/
 *.har
 password
 password.previous
+setup-code
+setup-code.previous
 access.txt
 subscription.json
 guard.enabled

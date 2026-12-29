@@ -16,6 +16,7 @@ func devicePanel(t *testing.T) (*webClient, *guardDevice) {
 	d := testGuardDevice(t)
 	m, _ := configFixture(t)
 	m.Guard, m.StateDir = d.g, d.g.dir
+	writeConfigFile(t, filepath.Join(m.StateDir, "password"), randomToken()+"\n")
 	app, err := newPanel(m, routerProfile{Address: "10.13.6.9", Prefix: 23, Bridge: "br5"})
 	if err != nil {
 		t.Fatal(err)

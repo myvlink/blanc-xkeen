@@ -468,7 +468,9 @@ func TestPanelGuardSessionRotation(t *testing.T) {
 	c.app = app
 	c.send(c.request("/api/guard", on.guard(false)), 401)
 	c.send(c.request("/api/login", map[string]string{"password": old}), 401)
-	after := c.login()
+	assertSetupState(t, c, true)
+	c.send(c.request(setupPath, ownerRequest(setupPath, app.setupCode, ownerPassphrase)), 204)
+	after := c.state("login", map[string]string{"password": ownerPassphrase})
 	c.send(c.request("/api/guard", on.guard(false)), 409)
 	if after.Guard == nil || !after.Guard.Active || after.Revision == on.Revision {
 		t.Fatal("panel restart lost protection or accepted a stale view")

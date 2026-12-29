@@ -81,12 +81,21 @@ fi
 
 rm "$tmp/data.tar.gz" "$cli" || fail 'Не удалось освободить место для установки.'
 umask 022
-opkg install "$ipk" || fail 'opkg сообщил об ошибке установки. Проверьте состояние пакета.'
+BLANC_INSTALL_HINT=1 opkg install "$ipk" || fail 'opkg сообщил об ошибке установки. Проверьте состояние пакета.'
 installed=$(opkg list-installed blanc-xkeen) || fail 'Не удалось проверить результат установки.'
 [ "$installed" = "blanc-xkeen - $version" ] || fail "Не подтверждена установка blanc-xkeen $version."
 cleanup "Пакет blanc-xkeen $version уже установлен."
 printf 'Успешно установлен blanc-xkeen %s (%s).\n' "$version" "$arch"
-printf '%s\n' \
-    'В домашней сети откройте адрес из поля url. Команда ниже покажет пароль панели. Скройте экран от посторонних.' \
-    'On your home network, open the address in the url field. Run this command in private to view the dashboard password.' \
-    'cat /opt/etc/blanc-xkeen/password'
+state=/opt/etc/blanc-xkeen
+if [ -e "$state/password" ] || [ -L "$state/password" ]; then
+    printf '%s\n' \
+        'В домашней сети откройте адрес из поля url и войдите с прежним паролем панели.' \
+        'On your home network, open the address in the url field and sign in with your existing dashboard password.'
+elif [ ! -L "$state" ] && [ ! -L "$state/setup-code" ]; then
+    printf '%s\n' \
+        'Дождитесь запуска панели в сети Home и откройте адрес из поля url. Задайте пароль панели.' \
+        'Получите одноразовый код в доверенном сеансе SSH Entware. Скройте экран от посторонних.' \
+        'Once the dashboard starts on Home, open the address in the url field and set your password.' \
+        'Read the one-time code in a trusted Entware SSH session. Keep your screen private.' \
+        'cat /opt/etc/blanc-xkeen/setup-code'
+fi

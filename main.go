@@ -21,7 +21,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -53,23 +52,6 @@ func readPrivateFile(path string) ([]byte, error) {
 		}
 	}
 	return os.ReadFile(path)
-}
-
-func passwordFile(dir string) (string, error) {
-	path := filepath.Join(dir, "password")
-	raw, err := readPrivateFile(path)
-	if os.IsNotExist(err) {
-		value := randomToken()
-		return value, atomicWrite(path, []byte(value+"\n"), 0600)
-	}
-	if err != nil {
-		return "", err
-	}
-	value := strings.TrimSpace(string(raw))
-	if decoded, err := base64.RawURLEncoding.Strict().DecodeString(value); err != nil || len(decoded) != 24 || len(value) != 32 {
-		return "", errors.New("повреждён файл пароля")
-	}
-	return value, nil
 }
 
 // Keep the private key across renewals, including recovery after a first-boot interruption.

@@ -46,6 +46,7 @@ echo "{target} $*" >> "$TEST_ROOT/events"
         self.cert.write_text("test")
         self.password = self.opt / "etc/blanc-xkeen/password"
         self.password.parent.mkdir(parents=True)
+        self.code = self.password.with_name("setup-code")
         self.password.write_text("private-test-sentinel")
         self.script = self.root / "install.sh"
         # Сохраняем имена членов tar с префиксом ./opt/.
@@ -61,7 +62,8 @@ case "$1" in
     install)
         echo "install ${2##*/}" >> "$TEST_ROOT/events"
         [ ! -e "${2%/*}/data.tar.gz" ] && [ ! -e "${2%/*}/blanc-xkeen" ] || exit 1
-        [ "$#" = 2 ] && cmp "$2" "$DIST/${2##*/}" && [ "$FAIL" != install ] ;;
+        [ "$#" = 2 ] && cmp "$2" "$DIST/${2##*/}" && [ "$FAIL" != install ] || exit 1
+        if [ "$RUN_POSTINST" = 1 ]; then /bin/sh "$TEST_ROOT/postinst" configure; fi ;;
     list-installed)
         echo "$*" >> "$TEST_ROOT/events"
         echo "blanc-xkeen - $INSTALLED"
@@ -113,8 +115,10 @@ if os.environ["FAIL"] == "curl":
                               })
         output = result.stdout + result.stderr
         self.assertNotIn("private-test-sentinel", output)
+        self.assertNotIn("private-code-sentinel", output)
+        self.assertNotIn(str(self.password), output)
         if args or result.returncode:
-            self.assertNotIn(str(self.password), output)
+            self.assertNotIn("setup-code", output)
             self.assertNotIn("password", output.lower())
             self.assertNotIn("парол", output.lower())
         return result
@@ -148,10 +152,41 @@ if os.environ["FAIL"] == "curl":
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("url", result.stdout)
-        self.assertIn(f"cat {self.password}", result.stdout)
+        self.assertNotIn("setup-code", result.stdout)
         self.assertIn("парол", result.stdout.lower())
         self.assertIn("password", result.stdout.lower())
         self.assertEqual(self.password.read_text(), "private-test-sentinel")
+
+    def test_first_install_wait_and_owner_hint(self):
+        self.password.unlink()
+        for ready in (False, True):
+            if ready:
+                self.code.write_text("private-code-sentinel")
+            result = self.run_installer()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("url", result.stdout)
+            self.assertIn("SSH", result.stdout)
+            self.assertIn(f"cat {self.code}", result.stdout)
+            self.assertIn("одноразов", result.stdout.lower())
+            self.assertIn("one-time", result.stdout.lower())
+            if not ready:
+                self.assertIn("Home", result.stdout)
+            self.invoke("--check")
+        self.password.write_text("private-test-sentinel")
+        self.assertNotIn("setup-code", self.run_installer().stdout)
+
+    def test_installer_and_postinst_print_one_setup_hint(self):
+        self.password.unlink()
+        postinst = (ROOT / "packaging/postinst").read_text().replace("/opt/", f"{self.opt}/")
+        (self.root / "postinst").write_text(postinst)
+        for name in ("etc/init.d/S96blanc-xkeen", "sbin/blanc-xkeen"):
+            path = self.opt / name
+            path.parent.mkdir(parents=True)
+            self.command(path, '#!/bin/sh\necho "$1" >> "$TEST_ROOT/events"\n')
+        result = self.run_installer(RUN_POSTINST="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("start\ndetect\n", self.events.read_text())
+        self.assertEqual(result.stdout.count(f"cat {self.code}"), 1)
 
     def test_check_only_runs_detection(self):
         events = ["print-architecture", "download ipk", "arm64 detect"]

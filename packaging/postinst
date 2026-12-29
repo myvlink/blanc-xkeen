@@ -7,3 +7,12 @@ exec 3>&-
 if ! /opt/sbin/blanc-xkeen detect; then
     echo 'Домашняя сеть пока не подтверждена. Панель повторит проверку при запуске.' >&2
 fi
+# install.sh покажет подсказку после проверки версии и очистки.
+[ "$BLANC_INSTALL_HINT" = 1 ] && exit 0
+state=/opt/etc/blanc-xkeen
+if [ ! -e "$state/password" ] && [ ! -L "$state/password" ] && [ ! -L "$state" ] && [ ! -L "$state/setup-code" ]; then
+    printf '%s\n' \
+        'После запуска панели в сети Home задайте пароль. Получите одноразовый код через SSH Entware.' \
+        'Once the dashboard starts on Home, use this one-time code from Entware SSH to set your password.' \
+        'cat /opt/etc/blanc-xkeen/setup-code'
+fi

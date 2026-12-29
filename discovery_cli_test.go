@@ -117,10 +117,11 @@ func TestPanelDetectedNetwork(t *testing.T) {
 
 func TestPanelTLSAddressChangeKeepsKeyAndAccess(t *testing.T) {
 	dir := t.TempDir()
-	password, err := passwordFile(dir)
-	if err != nil {
+	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	password := randomToken()
+	writeConfigFile(t, filepath.Join(dir, "password"), password+"\n")
 	first, err := certificate(dir, "10.13.6.9")
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +138,7 @@ func TestPanelTLSAddressChangeKeepsKeyAndAccess(t *testing.T) {
 		next.Leaf.VerifyHostname("10.13.6.9") == nil || next.Leaf.VerifyHostname("172.16.4.1") != nil || next.Leaf.NotAfter.Sub(next.Leaf.NotBefore) != 800*24*time.Hour {
 		t.Fatal("unexpected certificate migration")
 	}
-	if got, err := passwordFile(dir); err != nil || got != password {
+	if got, err := loadPanelAccess(dir, true); err != nil || got.password != password {
 		t.Fatal("password changed", err)
 	}
 }
@@ -331,7 +332,7 @@ func TestListenHomeNeverBindsWhenAmbiguous(t *testing.T) {
 func TestDetectDoesNotTouchExistingAccessOrProtection(t *testing.T) {
 	f := testRouter(t)
 	g := &Guard{dir: t.TempDir(), run: f.run, transport: f}
-	names := []string{"password", "guard.enabled", "boot.enabled", "cert.pem", "key.pem", "subscription.json"}
+	names := []string{"password", "setup-code", "guard.enabled", "boot.enabled", "cert.pem", "key.pem", "subscription.json"}
 	for _, name := range names {
 		if err := os.WriteFile(filepath.Join(g.dir, name), []byte("secret-state"), 0600); err != nil {
 			t.Fatal(err)

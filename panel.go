@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -12,9 +12,12 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 //go:embed web/*
@@ -47,17 +50,21 @@ type probeJob struct {
 }
 
 type panel struct {
-	host, origin, password string
-	lan                    netip.Prefix
-	home                   routerProfile
-	config                 *ConfigManager
-	updates                panelUpdates
-	fetch                  func(context.Context, string) ([]Location, error)
-	measure                func(context.Context, []Location, func(ProbeResult)) error
+	host, origin string
+	lan          netip.Prefix
+	home         routerProfile
+	config       *ConfigManager
+	updates      panelUpdates
+	fetch        func(context.Context, string) ([]Location, error)
+	measure      func(context.Context, []Location, func(ProbeResult)) error
 
-	auth     sync.Mutex
-	sessions map[string]time.Time
-	failed   map[netip.Addr]failures
+	// checking serializes expensive credential checks without blocking
+	// authorized users on an unrelated login. auth protects sessions.
+	checking    sync.Mutex
+	failed      map[netip.Addr]failures
+	auth        sync.Mutex
+	sessions    map[string]time.Time
+	panelAccess // replace under both checking and auth
 
 	operation          sync.Mutex
 	generation, source string
@@ -76,16 +83,15 @@ func newPanel(config *ConfigManager, profile routerProfile) (*panel, error) {
 	if err := os.MkdirAll(config.StateDir, 0700); err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(config.StateDir)
-	if err != nil || !info.IsDir() || os.Chmod(config.StateDir, 0700) != nil {
+	if !trustedDir(config.StateDir, false) || os.Chmod(config.StateDir, 0700) != nil {
 		return nil, errors.New("недоступен каталог панели")
 	}
-	password, err := passwordFile(config.StateDir)
+	access, err := loadPanelAccess(config.StateDir, true)
 	if err != nil {
 		return nil, err
 	}
 	app := &panel{
-		host: host, origin: "https://" + host, password: password,
+		host: host, origin: "https://" + host, panelAccess: access,
 		lan: lan, home: profile,
 		config: config, fetch: fetchFeed, measure: runProbes, updates: newPanelUpdater(profile),
 		sessions: make(map[string]time.Time), failed: make(map[netip.Addr]failures),
@@ -103,32 +109,42 @@ func fail(w http.ResponseWriter, status int, message string) {
 	json.NewEncoder(w).Encode(map[string]string{"error": message})
 }
 
-func (p *panel) authorized(token string) bool {
+func (p *panel) authorize(w http.ResponseWriter, path, token string) bool {
 	p.auth.Lock()
-	defer p.auth.Unlock()
-	return time.Now().Before(p.sessions[token])
+	authorized := time.Now().Before(p.sessions[token])
+	pending := p.setupCode != ""
+	p.auth.Unlock()
+	if path == "/api/setup" {
+		if !pending {
+			fail(w, 409, "Пароль панели уже задан. Войдите в панель.")
+		}
+		return pending
+	}
+	if authorized {
+		return true
+	}
+	if path == "/api/state" && pending {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(401)
+		json.NewEncoder(w).Encode(map[string]any{"error": "Создайте пароль панели.", "setupRequired": true})
+	} else {
+		fail(w, 401, "Войдите в панель заново.")
+	}
+	return false
 }
 
 func (p *panel) login(w http.ResponseWriter, addr netip.Addr, password string, cookie *http.Cookie) bool {
+	if !p.checking.TryLock() {
+		fail(w, 423, "Панель проверяет данные доступа. Повторите попытку.")
+		return false
+	}
+	defer p.checking.Unlock()
+	if !p.verifyOwner(w, addr, "/api/login", password) {
+		return false
+	}
 	p.auth.Lock()
 	defer p.auth.Unlock()
 	now := time.Now()
-	attempt := p.failed[addr]
-	if !now.Before(attempt.until) {
-		attempt = failures{until: now.Add(time.Minute)}
-	}
-	if attempt.count >= 5 {
-		w.Header().Set("Retry-After", "60")
-		fail(w, 429, "Слишком много попыток. Повторите вход через минуту.")
-		return false
-	}
-	if subtle.ConstantTimeCompare([]byte(password), []byte(p.password)) != 1 {
-		attempt.count++
-		p.failed[addr] = attempt
-		fail(w, 401, "Неверный пароль панели. Проверьте его и повторите вход.")
-		return false
-	}
-	delete(p.failed, addr)
 	delete(p.sessions, cookie.Value)
 	var oldest string
 	for token, expires := range p.sessions {
@@ -149,22 +165,96 @@ func (p *panel) login(w http.ResponseWriter, addr netip.Addr, password string, c
 	return true
 }
 
+func clearCookie(w http.ResponseWriter, cookie *http.Cookie) {
+	cookie.Value = ""
+	cookie.MaxAge = -1
+	http.SetCookie(w, cookie)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 type command struct {
-	Enabled  *bool  `json:"enabled"`
-	Confirm  bool   `json:"confirm"`
-	Password string `json:"password"`
-	ID       string `json:"id"`
-	Revision string `json:"revision"`
-	Source   string `json:"source"`
+	newPassword, confirmPassword string
+	Enabled                      *bool  `json:"enabled"`
+	Confirm                      bool   `json:"confirm"`
+	Password                     string `json:"password"`
+	ID                           string `json:"id"`
+	Revision                     string `json:"revision"`
+	Source                       string `json:"source"`
+}
+
+// configFields already validated JSON syntax. encoding/json silently replaces
+// lone UTF-16 surrogates with U+FFFD. Reject that lossy conversion, but keep
+// literal U+FFFD and valid escaped supplementary characters unchanged.
+func passwordString(raw []byte, out *string) bool {
+	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, out) != nil {
+		return false
+	}
+	if !strings.ContainsRune(*out, utf8.RuneError) {
+		return true
+	}
+	for {
+		i := bytes.IndexByte(raw, '\\')
+		if i < 0 {
+			return true
+		}
+		if raw[i+1] != 'u' {
+			raw = raw[i+2:]
+			continue
+		}
+		first, _ := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+		raw = raw[i+6:]
+		if !utf16.IsSurrogate(rune(first)) {
+			continue
+		}
+		if !bytes.HasPrefix(raw, []byte(`\u`)) {
+			return false
+		}
+		second, _ := strconv.ParseUint(string(raw[2:6]), 16, 16)
+		if utf16.DecodeRune(rune(first), rune(second)) == utf8.RuneError {
+			return false
+		}
+		raw = raw[6:]
+	}
+}
+
+// Password endpoints accept only the exact set of string fields. Keep the
+// new fields out of the generic decoder used for other panel operations.
+func passwordCommand(raw []byte, path string) *command {
+	if !utf8.Valid(raw) {
+		return nil
+	}
+	fields := configFields(raw)
+	var cmd command
+	required := map[string]*string{"password": &cmd.Password}
+	if path != "/api/login" {
+		proof := "currentPassword"
+		if path == "/api/setup" {
+			proof = "code"
+		}
+		required = map[string]*string{proof: &cmd.Password, "newPassword": &cmd.newPassword, "confirmPassword": &cmd.confirmPassword}
+	}
+	if len(fields) != len(required) {
+		return nil
+	}
+	for key, out := range required {
+		field := fields[strings.ToLower(key)]
+		if field.name != key || !passwordString(field.raw, out) {
+			return nil
+		}
+	}
+	return &cmd
 }
 
 func readCommand(w http.ResponseWriter, r *http.Request) *command {
-	if content, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); content != "application/json" {
+	content, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaErr != nil || content != "application/json" || len(r.Header.Values("Content-Type")) != 1 {
 		fail(w, 415, "Нужен запрос в формате JSON.")
 		return nil
 	}
 	limit := int64(4096)
-	if r.URL.Path == "/api/import" {
+	if r.URL.Path == "/api/password" || r.URL.Path == "/api/setup" {
+		limit = 5120 // Three 128-character values, even with JSON surrogate pairs.
+	} else if r.URL.Path == "/api/import" {
 		limit = maxFeedBytes + (128 << 10)
 	}
 	body := http.MaxBytesReader(w, r.Body, limit)
@@ -179,7 +269,15 @@ func readCommand(w http.ResponseWriter, r *http.Request) *command {
 	case "/api/update/install":
 		required = []string{"revision", "id", "confirm"}
 	}
-	if required != nil {
+	if r.URL.Path == "/api/login" || r.URL.Path == "/api/setup" || r.URL.Path == "/api/password" {
+		var raw []byte
+		raw, err = io.ReadAll(body)
+		if err == nil {
+			if cmd = passwordCommand(raw, r.URL.Path); cmd != nil {
+				return cmd
+			}
+		}
+	} else if required != nil {
 		// Require exact names and reject duplicate keys, including confirm.
 		var raw []byte
 		raw, err = io.ReadAll(body)
@@ -227,7 +325,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
 	origins := r.Header.Values("Origin")
-	if err != nil || !p.lan.Contains(peer.Addr()) || r.Host != p.host ||
+	if err != nil || !p.lan.Contains(peer.Addr()) || r.Host != p.host || r.TLS == nil && strings.HasPrefix(p.origin, "https://") ||
 		len(origins) > 1 || len(origins) == 1 && origins[0] != p.origin || r.Method == http.MethodPost && len(origins) != 1 {
 		fail(w, 403, "Запрос отклонён. Откройте панель в домашней сети.")
 		return
@@ -266,7 +364,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 405, "Нужен запрос GET или POST.")
 			return
 		}
-	case "/api/login", "/api/logout", "/api/guard", "/api/boot", "/api/import", "/api/refresh", "/api/apply", "/api/restore", "/api/probe/stop",
+	case "/api/login", "/api/setup", "/api/password", "/api/logout", "/api/guard", "/api/boot", "/api/import", "/api/refresh", "/api/apply", "/api/restore", "/api/probe/stop",
 		"/api/update/check", "/api/update/install":
 		if r.Method != http.MethodPost {
 			fail(w, 405, "Нужен запрос POST.")
@@ -281,11 +379,10 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if existing, err := r.Cookie(sessionCookie); err == nil {
 		cookie.Value = existing.Value
 	}
-	if path != "/api/login" && !p.authorized(cookie.Value) {
-		fail(w, 401, "Войдите в панель заново.")
+	if path != "/api/login" && !p.authorize(w, path, cookie.Value) {
 		return
 	}
-	if strings.HasPrefix(path, "/api/update") && r.URL.RawQuery != "" {
+	if (strings.HasPrefix(path, "/api/update") || path == "/api/login" || path == "/api/password" || path == "/api/setup") && r.URL.RawQuery != "" {
 		fail(w, 400, "Проверьте формат запроса.")
 		return
 	}
@@ -303,14 +400,22 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.auth.Lock()
 		delete(p.sessions, cookie.Value)
 		p.auth.Unlock()
-		cookie.Value = ""
-		cookie.MaxAge = -1
-		http.SetCookie(w, cookie)
-		w.WriteHeader(http.StatusNoContent)
+		clearCookie(w, cookie)
 		return
 	}
 	if !p.operation.TryLock() {
 		fail(w, 423, "Панель выполняет другую операцию. Дождитесь её завершения.")
+		return
+	}
+	// Authorization can expire or be revoked while the body is arriving.
+	// Check again under the same lock that protects password changes.
+	if !p.authorize(w, path, cookie.Value) {
+		p.operation.Unlock()
+		return
+	}
+	if path == "/api/setup" || path == "/api/password" {
+		p.changePassword(w, peer.Addr(), path, cmd, cookie)
+		p.operation.Unlock()
 		return
 	}
 	if path == "/api/update" || path == "/api/probe" && r.Method == http.MethodGet {

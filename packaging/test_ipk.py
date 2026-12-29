@@ -180,6 +180,7 @@ class Package(unittest.TestCase):
             self.assertTrue((ROOT / asset).read_bytes() in elf, f"не встроен {asset}")
         self.assertNotIn(str(ROOT).encode(), elf)
         self.assertNotIn(b"demo-test-only", elf)
+        self.assertNotIn(b"demo-setup-code-for-preview-only", elf)
 
 
 class Service(unittest.TestCase):
@@ -422,14 +423,36 @@ echo "$1" >> "$TEST_ROOT/started"
         self.assertIn("Policy7", result.stdout)
         self.assertIn("GigabitEthernet0/Vlan2", result.stdout)
         self.assertNotIn("existing", result.stdout + result.stderr)
+        self.assertNotIn("setup-code", result.stdout + result.stderr)
+        self.assertNotIn(str(self.state / "password"), result.stdout + result.stderr)
         self.assertEqual((self.root / "detections").read_text().splitlines(), ["detect"])
         self.assertFalse(self.calls.exists())
+
+    def test_postinst_setup_hint_only_for_pending_owner(self):
+        password = self.state / "password"
+        password.unlink()
+        code = self.state / "setup-code"
+        code.write_text("private-code-sentinel")
+        for active in (False, True):
+            if active:
+                password.write_text("private-verifier-sentinel")
+            result = self.invoke("configure", script=self.root / "postinst")
+            output = result.stdout + result.stderr
+            self.assertNotIn("sentinel", output)
+            self.assertNotIn(str(password), output)
+            if active:
+                self.assertNotIn("setup-code", output)
+            else:
+                self.assertIn("SSH", output)
+                self.assertIn(f"cat {code}", output)
 
     def test_postinst_no_home_reports_wait_and_allows_service_retry(self):
         shutil.rmtree(self.state)
         result = self.invoke("configure", script=self.root / "postinst", HOME_DOWN="1")
         self.assertIn("Home", result.stdout + result.stderr)
         self.assertIn("повтор", result.stderr.lower())
+        self.assertIn(f"cat {self.state / 'setup-code'}", result.stdout + result.stderr)
+        self.assertIn("SSH", result.stdout + result.stderr)
         self.assertNotIn("https://", result.stdout + result.stderr)
         self.invoke("status")
         self.assertTrue(self.state.is_dir())

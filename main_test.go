@@ -41,6 +41,7 @@ type webClient struct {
 func makePanel(t *testing.T) *webClient {
 	t.Helper()
 	m, _ := configFixture(t)
+	writeConfigFile(t, filepath.Join(m.StateDir, "password"), randomToken()+"\n")
 	app, err := newPanel(m, testLAN())
 	if err != nil {
 		t.Fatal(err)
@@ -81,8 +82,11 @@ func (c *webClient) send(r *http.Request, status int) *httptest.ResponseRecorder
 	if !strings.Contains(w.Header().Get("Cache-Control"), "no-store") {
 		c.t.Fatal("missing no-store")
 	}
-	for _, secret := range []string{c.app.password, "private-user", "private-server", "private-sni", "server-four", "user-four", "secret-link", "vless://", "streamSettings", "outbound", "publicKey"} {
-		if strings.Contains(w.Body.String(), secret) {
+	c.app.auth.Lock()
+	access := c.app.panelAccess
+	c.app.auth.Unlock()
+	for _, secret := range []string{access.password, access.setupCode, ownerPassphrase, "private-user", "private-server", "private-sni", "server-four", "user-four", "secret-link", "vless://", "streamSettings", "outbound", "publicKey"} {
+		if secret != "" && (strings.Contains(w.Body.String(), secret) || strings.Contains(w.Header().Get("Set-Cookie"), secret)) {
 			c.t.Fatalf("secret in %s", r.URL.Path)
 		}
 	}
@@ -434,13 +438,40 @@ func TestPanelTLSUpgrade(t *testing.T) {
 	}
 }
 
+func previewClient(t *testing.T) *webClient {
+	t.Helper()
+	m, _ := configFixture(t)
+	if os.Getenv("BLANC_PREVIEW_SETUP") == "1" {
+		writeConfigFile(t, filepath.Join(m.StateDir, "setup-code"), "demo-setup-code-for-preview-only\n")
+	} else {
+		verifier, err := passwordVerifier("demo-test-only")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeConfigFile(t, filepath.Join(m.StateDir, "password"), verifier+"\n")
+	}
+	c := ownerClient(t, m)
+	previewProbes(t, c.app)
+	return c
+}
+
+func TestOwnerPreviewModes(t *testing.T) {
+	t.Setenv("BLANC_PREVIEW_SETUP", "0")
+	c := previewClient(t)
+	c.state("login", map[string]string{"password": "demo-test-only"})
+	c.send(c.request(passwordPath, ownerRequest(passwordPath, "demo-test-only", ownerPassphrase)), 204)
+	t.Setenv("BLANC_PREVIEW_SETUP", "1")
+	c = previewClient(t)
+	assertSetupState(t, c, true)
+	c.send(c.request(setupPath, ownerRequest(setupPath, "demo-setup-code-for-preview-only", ownerPassphrase)), 204)
+	c.state("login", map[string]string{"password": ownerPassphrase})
+}
+
 func TestPreview(t *testing.T) {
 	if os.Getenv("BLANC_PREVIEW") != "1" {
 		t.Skip("set BLANC_PREVIEW=1 for local UI preview")
 	}
-	c := makePanel(t)
-	previewProbes(t, c.app)
-	c.app.password = "demo-test-only"
+	c := previewClient(t)
 	c.app.host = "127.0.0.1:19443"
 	c.app.lan = netip.MustParsePrefix("127.0.0.1/32")
 	c.app.origin = "http://" + c.app.host
