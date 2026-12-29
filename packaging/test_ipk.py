@@ -167,7 +167,7 @@ case "$*" in
         fi
         [ "$RCI" != down ] ;;
     "guard status")
-        [ "$ORPHAN" != 1 ] || exit 1
+        [ -d "$TEST_ROOT/opt/etc/blanc-xkeen" ] && [ "$ORPHAN" != 1 ] || exit 1
         if [ -e "$TEST_ROOT/opt/etc/blanc-xkeen/guard.enabled" ]; then
             echo '{"enabled":true,"active":true}'
         else
@@ -356,11 +356,31 @@ sleep() {
         self.assertFalse(self.calls.exists())
 
     def test_postinst_no_home_reports_wait_and_allows_service_retry(self):
+        shutil.rmtree(self.state)
         result = self.invoke("configure", script=self.root / "postinst", HOME_DOWN="1")
         self.assertIn("Home", result.stdout + result.stderr)
         self.assertIn("повтор", result.stderr.lower())
         self.assertNotIn("https://", result.stdout + result.stderr)
         self.invoke("status")
+        self.assertTrue(self.state.is_dir())
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list(self.state.iterdir()), [])
+        self.invoke("remove", script=self.root / "prerm", ORPHAN="1", ok=False)
+        self.invoke("remove", script=self.root / "prerm")
+        self.invoke("status", ok=False)
+
+    def test_service_refuses_unsafe_state_directory(self):
+        other = self.root / "other"
+        self.state.rename(other)
+        other.chmod(0o755)
+        self.state.symlink_to(other)
+        self.invoke("configure", script=self.root / "postinst", HOME_DOWN="1", ok=False)
+        self.assertEqual(other.stat().st_mode & 0o777, 0o755)
+        self.state.unlink()
+        self.state.write_text("keep")
+        self.invoke("start", ok=False)
+        self.assertEqual(self.state.read_text(), "keep")
+        self.assertFalse((self.root / "starts").exists())
 
     def test_install_restart_upgrade_and_remove(self):
         self.invoke("start", script=self.early)

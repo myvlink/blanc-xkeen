@@ -4,6 +4,7 @@ export SSL_CERT_FILE=/opt/etc/ssl/cert.pem
 umask 077
 binary=/opt/sbin/blanc-xkeen
 pidfile=/opt/var/run/blanc-xkeen.pid
+state=/opt/etc/blanc-xkeen
 
 # У CLI guard тот же inode. Панель запущена без дополнительных аргументов.
 running() {
@@ -27,6 +28,9 @@ status() {
 
 start() {
     if ! running; then
+        # guard status и prerm берут блокировку и во время ожидания Home.
+        [ ! -L "$state" ] || return 1
+        [ -d "$state" ] || mkdir -m 700 "$state" || return 1
         # Ограничиваем поиск start-stop-daemon панелью, даже если работает guard.
         rm -f "$pidfile" || return 1
         /opt/sbin/start-stop-daemon -S -b -x "$binary" -m -p "$pidfile" </dev/null >/dev/null 2>&1 || return 1
