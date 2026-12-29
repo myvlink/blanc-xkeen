@@ -1,0 +1,80 @@
+#!/bin/sh
+set -eu
+export PATH=/opt/bin:/opt/sbin:/usr/bin:/usr/sbin:/bin:/sbin
+export SSL_CERT_FILE=/opt/etc/ssl/cert.pem
+version=@VERSION@
+url=https://github.com/myvlink/blanc-xkeen/releases/download/v@RELEASE@
+
+fail() {
+    printf 'Ошибка: %s\n' "$1" >&2
+    exit 1
+}
+
+if [ "$#" -ne 0 ] && { [ "$#" -ne 1 ] || [ "$1" != --check ]; }; then
+    fail 'Использование: sh install.sh [--check]'
+fi
+for cmd in opkg awk df mktemp curl sha256sum tar chmod rm; do
+    command -v "$cmd" >/dev/null || fail "Не найдена команда $cmd. Проверьте установку Entware."
+done
+[ -s "$SSL_CERT_FILE" ] || fail "Нужен пакет ca-bundle с файлом $SSL_CERT_FILE."
+
+# Суффикс _kn допустим только вместе с той же базовой архитектурой.
+architectures=$(opkg print-architecture) || fail 'Не удалось получить архитектуры Entware.'
+arch=$(printf '%s\n' "$architectures" | awk '
+    NF == 0 { next }
+    NF != 3 || $1 != "arch" || $3 !~ /^[0-9]+$/ { exit 1 }
+    $2 == "all" || $2 == "noarch" { next }
+    {
+        name = $2
+        if (!sub(/_kn$/, "", name)) base = name
+        if (name == "" || (abi != "" && name != abi)) exit 1
+        abi = name
+    }
+    END {
+        if (base == "") exit 1
+        print base
+    }
+') || fail 'Не удалось однозначно определить базовую архитектуру Entware.'
+case "$arch" in
+    aarch64-3.10) @aarch64-3.10@ ;;
+    mips-3.4)     @mips-3.4@ ;;
+    mipsel-3.4)   @mipsel-3.4@ ;;
+    *) fail 'Архитектура Entware не поддерживается.' ;;
+esac
+
+space=$(df -Pk /opt/) || fail 'Не удалось проверить свободное место на /opt.'
+printf '%s\n' "$space" | awk -v need="$kib" '
+    NR == 2 && $4 ~ /^[0-9]+$/ && $4 >= need { ok = 1 }
+    END { exit !ok }
+' || fail "Проверьте свободное место на /opt. Нужно не менее $kib КиБ."
+
+umask 077
+tmp=$(mktemp -d /opt/.blanc-xkeen.XXXXXX) || fail 'Не удалось создать временную папку на /opt.'
+trap 'rm -rf "$tmp"' 0
+trap 'fail "Получен сигнал прерывания."' HUP INT TERM
+name="blanc-xkeen_${version}_${arch}.ipk"
+ipk="$tmp/$name"
+printf 'Загрузка %s\n' "$name"
+curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --cacert "$SSL_CERT_FILE" --connect-timeout 15 --max-time 180 --max-filesize "$bytes" \
+    --output "$ipk" "$url/$name" || fail 'Не удалось загрузить пакет по HTTPS.'
+actual=$(sha256sum < "$ipk") || fail 'Не удалось вычислить SHA-256 пакета.'
+[ "${actual%% *}" = "$sha" ] || fail 'Контрольная сумма SHA-256 пакета не совпала.'
+
+# Извлекаем только CLI из проверенного пакета. Проверяем оба вызова tar отдельно.
+tar -xzOf "$ipk" ./data.tar.gz > "$tmp/data.tar.gz" || fail 'Не удалось прочитать пакет.'
+cli="$tmp/blanc-xkeen"
+tar -xzOf "$tmp/data.tar.gz" ./opt/sbin/blanc-xkeen > "$cli" || fail 'Не удалось извлечь программу.'
+[ -s "$cli" ] && chmod 700 "$cli" || fail 'Не удалось подготовить проверку.'
+"$cli" detect || fail 'Проверка устройства не пройдена. Установка отменена.'
+if [ "$#" -eq 1 ]; then
+    echo 'Проверка пройдена. Установка не выполнялась.'
+    exit 0
+fi
+
+rm "$tmp/data.tar.gz" "$cli" || fail 'Не удалось освободить место для установки.'
+umask 022
+opkg install "$ipk" || fail 'opkg сообщил об ошибке установки. Проверьте состояние пакета.'
+installed=$(opkg list-installed blanc-xkeen) || fail 'Не удалось проверить результат установки.'
+[ "$installed" = "blanc-xkeen - $version" ] || fail "Не подтверждена установка blanc-xkeen $version."
+printf 'Успешно установлен blanc-xkeen %s (%s).\n' "$version" "$arch"

@@ -1,5 +1,6 @@
 """Проверка готового пакета. Временный /opt не связан с роутером."""
 import gzip
+import hashlib
 import io
 from pathlib import Path
 import shutil
@@ -12,8 +13,14 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.4.4-1"
-IPK = ROOT / f"dist/blanc-xkeen_{VERSION}_aarch64-3.10.ipk"
+VERSION = "1.5.0-1"
+DIST = ROOT / "dist"
+# EI_CLASS, EI_DATA, e_machine, минимальный набор инструкций Go
+TARGETS = {
+    "aarch64-3.10": (2, 1, 183, b"GOARM64=v8.0"),
+    "mips-3.4": (1, 2, 8, b"GOMIPS=softfloat"),
+    "mipsel-3.4": (1, 1, 8, b"GOMIPS=softfloat"),
+}
 INIT = "./opt/etc/init.d/S96blanc-xkeen"
 EARLY = "./opt/etc/init.d/S04blanc-guard"
 HOOK = "./opt/etc/ndm/netfilter.d/blanc-guard.sh"
@@ -45,13 +52,25 @@ class Package(unittest.TestCase):
             result = subprocess.run(["./build.sh"], cwd=project, text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("web/", result.stderr)
-            self.assertFalse((project / "dist" / IPK.name).exists())
+            self.assertFalse(list((project / "dist").glob("*.ipk")))
 
     def test_package(self):
         self.assertTrue((ROOT / "build.sh").is_file(), "отсутствует build.sh")
         result = subprocess.run(["./build.sh"], cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE)
-        self.assertEqual(result.stdout.splitlines(), [str(IPK.relative_to(ROOT))])
-        outer = self.archive(IPK.read_bytes(), {
+        packages = {arch: DIST / f"blanc-xkeen_{VERSION}_{arch}.ipk" for arch in TARGETS}
+        installer, sums = DIST / "install.sh", DIST / "SHA256SUMS"
+        assets = [*packages.values(), installer]
+        self.assertCountEqual(result.stdout.splitlines(), [str(p.relative_to(ROOT)) for p in [*assets, sums]])
+        self.assertEqual(sums.read_text().splitlines(), [
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in assets
+        ])
+        subprocess.run(["/bin/sh", "-n", installer], check=True)
+        for arch, path in packages.items():
+            with self.subTest(arch=arch):
+                self.check_package(arch, path.read_bytes())
+
+    def check_package(self, arch, raw):
+        outer = self.archive(raw, {
             "./debian-binary": 0o644, "./data.tar.gz": 0o644, "./control.tar.gz": 0o644,
         })
         self.assertEqual(outer["./debian-binary"], b"2.0\n")
@@ -61,7 +80,7 @@ class Package(unittest.TestCase):
         fields = dict(line.split(": ", 1) for line in control["./control"].decode().splitlines())
         self.assertEqual(fields["Package"], "blanc-xkeen")
         self.assertEqual(fields["Version"], VERSION)
-        self.assertEqual(fields["Architecture"], "aarch64-3.10")
+        self.assertEqual(fields["Architecture"], arch)
         self.assertEqual(fields["Depends"], "ca-bundle")
         self.assertEqual(int(fields["Installed-Size"]), len(gzip.decompress(outer["./data.tar.gz"])))
         data = self.archive(outer["./data.tar.gz"], dict.fromkeys([
@@ -73,14 +92,21 @@ class Package(unittest.TestCase):
             self.assertEqual(script, (ROOT / "packaging" / Path(name).name).read_bytes())
             subprocess.run(["/bin/sh", "-n"], input=script, check=True)
         elf = data[BINARY]
-        self.assertEqual(elf[:6], b"\x7fELF\x02\x01")  # ELF64, little endian
-        self.assertEqual(struct.unpack_from("<H", elf, 18)[0], 183)  # EM_AARCH64
-        off, = struct.unpack_from("<Q", elf, 32)
-        size, count = struct.unpack_from("<HH", elf, 54)
-        types = {struct.unpack_from("<I", elf, off+i*size)[0] for i in range(count)}
+        bits, order, machine, instructions = TARGETS[arch]
+        self.assertEqual(elf[:6], b"\x7fELF" + bytes([bits, order]))
+        self.assertIn(instructions, elf)
+        endian = "<" if order == 1 else ">"
+        self.assertEqual(struct.unpack_from(endian + "H", elf, 18)[0], machine)
+        if bits == 2:
+            off, = struct.unpack_from(endian + "Q", elf, 32)
+            size, count = struct.unpack_from(endian + "HH", elf, 54)
+        else:
+            off, = struct.unpack_from(endian + "I", elf, 28)
+            size, count = struct.unpack_from(endian + "HH", elf, 42)
+        types = {struct.unpack_from(endian + "I", elf, off+i*size)[0] for i in range(count)}
         self.assertIn(1, types)
         self.assertFalse(types & {2, 3})  # PT_DYNAMIC, PT_INTERP
-        for asset in ("index.html", "app.js", "style.css"):
+        for asset in ("index.html", "app.js", "style.css", "alps.svg", "mark.svg"):
             self.assertTrue((ROOT / "web" / asset).read_bytes() in elf, f"не встроен web/{asset}")
         self.assertNotIn(str(ROOT).encode(), elf)
         self.assertNotIn(b"demo-test-only", elf)
