@@ -99,16 +99,19 @@ if os.environ["FAIL"] == "curl":
         path.write_text(content)
         path.chmod(0o755)
 
-    def invoke(self, *args, arch="aarch64-3.10", abis=ARM, ok=True, **env):
+    def run_installer(self, *args, abis=ARM, **env):
         self.events.write_text("")
+        return subprocess.run(["/bin/sh", self.script, *args], cwd=self.root, timeout=10,
+                              capture_output=True, text=True, env={
+                                  "PATH": "/bin:/usr/bin", "TEST_ROOT": str(self.root),
+                                  "DIST": str(self.dist), "ABIS": abis, "FAIL": "",
+                                  "INSTALLED": "1.5.0-1", **env,
+                              })
+
+    def invoke(self, *args, arch="aarch64-3.10", ok=True, **env):
         before = set(self.opt.rglob("*"))
         cert = self.cert.read_bytes()
-        result = subprocess.run(["/bin/sh", self.script, *args], cwd=self.root, timeout=10,
-                                capture_output=True, text=True, env={
-                                    "PATH": "/bin:/usr/bin", "TEST_ROOT": str(self.root),
-                                    "DIST": str(self.dist), "ABIS": abis, "FAIL": "",
-                                    "INSTALLED": "1.5.0-1", **env,
-                                })
+        result = self.run_installer(*args, **env)
         log = self.events.read_text().splitlines()
         self.assertEqual(result.returncode == 0, ok, (log, result.stdout, result.stderr))
         if not ok:
@@ -188,6 +191,23 @@ sys.exit(1)
 exec /bin/rm "$@"
 """)
         self.assertEqual(self.invoke(ok=False), ["print-architecture", "download ipk", "arm64 detect"])
+
+    def test_final_cleanup_failure_is_not_success(self):
+        self.command("rm", """#!/bin/sh
+[ "$1" != -rf ] || exit 1
+exec /bin/rm "$@"
+""")
+        for args, state in [(("--check",), "Установка не выполнялась"), ((), "уже установлен")]:
+            with self.subTest(args=args):
+                before = set(self.opt.iterdir())
+                result = self.run_installer(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotRegex(result.stdout.lower(), "успешно|проверка пройдена")
+                self.assertIn(state, result.stderr)
+                self.assertIn("не удалось удалить", result.stderr.lower())
+                leftover, = set(self.opt.iterdir()) - before
+                self.assertIn(str(leftover), result.stderr)
+                self.assertEqual("list-installed blanc-xkeen" in self.events.read_text(), not args)
 
     def test_install_error_or_stale_version_is_not_success(self):
         installed = ["print-architecture", "download ipk", "arm64 detect", "install ipk"]

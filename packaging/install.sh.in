@@ -10,6 +10,12 @@ fail() {
     exit 1
 }
 
+cleanup() {
+    # При раннем выходе сработает trap, здесь проверяем результат сами.
+    trap - 0
+    rm -rf "$tmp" || fail "$1 Не удалось удалить временную папку $tmp."
+}
+
 if [ "$#" -ne 0 ] && { [ "$#" -ne 1 ] || [ "$1" != --check ]; }; then
     fail 'Использование: sh install.sh [--check]'
 fi
@@ -68,6 +74,7 @@ tar -xzOf "$tmp/data.tar.gz" ./opt/sbin/blanc-xkeen > "$cli" || fail 'Не уд�
 [ -s "$cli" ] && chmod 700 "$cli" || fail 'Не удалось подготовить проверку.'
 "$cli" detect || fail 'Проверка устройства не пройдена. Установка отменена.'
 if [ "$#" -eq 1 ]; then
+    cleanup 'Установка не выполнялась.'
     echo 'Проверка пройдена. Установка не выполнялась.'
     exit 0
 fi
@@ -77,4 +84,5 @@ umask 022
 opkg install "$ipk" || fail 'opkg сообщил об ошибке установки. Проверьте состояние пакета.'
 installed=$(opkg list-installed blanc-xkeen) || fail 'Не удалось проверить результат установки.'
 [ "$installed" = "blanc-xkeen - $version" ] || fail "Не подтверждена установка blanc-xkeen $version."
+cleanup "Пакет blanc-xkeen $version уже установлен."
 printf 'Успешно установлен blanc-xkeen %s (%s).\n' "$version" "$arch"
