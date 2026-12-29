@@ -4,7 +4,12 @@ const $ = id => document.getElementById(id);
 const dialog = $("confirm");
 const guardDialog = $("guard-confirm");
 const updateDialog = $("update-confirm");
+const passwordDialog = $("password-dialog");
 const password = $("password");
+const ownerFields = {
+  setup: ["setup-code", "setup-password", "setup-confirm"],
+  password: ["current-password", "new-password", "confirm-password"],
+};
 const source = $("source");
 const search = $("search");
 const sort = $("sort");
@@ -34,9 +39,10 @@ async function request(action, body, expectedTarget) {
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const response = await fetch("/api/" + action, { ...options, signal: controller.signal });
-    if (response.status === 204 && action === "logout") return null;
+    if (response.status === 204 && (action === "logout" || ownerFields[action])) return null;
+    if (response.ok && ownerFields[action]) throw new Error("Invalid password response");
     const value = await response.json();
-    if (!response.ok) throw { status: response.status, message: value.error };
+    if (!response.ok) throw { status: response.status, message: value.error, setupRequired: value.setupRequired === true };
     if (action === "update/check" || action === "update/install") {
       const u = value?.update;
       const install = action === "update/install";
@@ -64,13 +70,66 @@ function notice(message = "", error = false) {
   $("notice").querySelector("use").setAttribute("href", error ? "#i-alert" : "#i-check");
 }
 
-function reveal(show) {
-  password.type = show ? "text" : "password";
-  $("show-password").setAttribute("aria-label", show ? "Скрыть пароль" : "Показать пароль");
-  $("show-password").querySelector("use").setAttribute("href", show ? "#i-hide" : "#i-eye");
+function reveal(id, show) {
+  const button = $("show-" + id);
+  $(id).type = show ? "text" : "password";
+  button.setAttribute("aria-label", (show ? "Скрыть " : "Показать ") + button.dataset.subject);
+  button.querySelector("use").setAttribute("href", show ? "#i-hide" : "#i-eye");
 }
 
-function signedOut(message = "") {
+function clearOwnerForm(action, reset = false) {
+  setError(action + "-error");
+  for (const id of ownerFields[action]) {
+    $(id).setAttribute("aria-invalid", "false");
+    if (reset) {
+      $(id).value = "";
+      reveal(id, false);
+    }
+  }
+}
+
+function ownerError(action, message, field) {
+  setError(action + "-error", message);
+  if (field) {
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+  }
+}
+
+function submitOwner(action) {
+  const setup = action === "setup";
+  if (busy) return;
+  if (setup ? $("setup-form").hidden || $("login").hidden : !passwordDialog.open || !state || changeLocked()) return;
+  clearOwnerForm(action);
+  const [proof, next, confirm] = ownerFields[action].map($);
+  const newPassword = next.value;
+  const confirmPassword = confirm.value;
+  if (/^\p{White_Space}*$/u.test(proof.value)) {
+    return ownerError(action, setup ? "Вставьте одноразовый код из Entware." : "Введите текущий пароль.", proof);
+  }
+  // The server counts code points. HTML maxlength counts UTF-16 code units.
+  if (!/^.{15,128}$/su.test(newPassword)) {
+    return ownerError(action, "Введите от 15 до 128 символов.", next);
+  }
+  if (/[\p{Cc}\p{Cs}]/u.test(newPassword) || /^\p{White_Space}+$/u.test(newPassword)) {
+    return ownerError(action, "Уберите управляющие знаки. Пароль не может состоять только из пробелов.", next);
+  }
+  if (newPassword === proof.value) {
+    return ownerError(action, setup ? "Пароль должен отличаться от одноразового кода." : "Новый пароль должен отличаться от текущего.", next);
+  }
+  if (newPassword !== confirmPassword) return ownerError(action, "Пароли не совпадают. Повторите новый пароль.", confirm);
+  run(action, { [setup ? "code" : "currentPassword"]: proof.value, newPassword, confirmPassword });
+}
+
+function clearCredentials() {
+  if (passwordDialog.open) passwordDialog.close();
+  clearOwnerForm("password", true);
+  clearOwnerForm("setup", true);
+  password.value = "";
+  reveal("password", false);
+}
+
+function signedOut(message = "", setup = false) {
   clearTimeout(pollTimer);
   clearTimeout(retryTimer);
   state = pending = guardChange = updateOffer = null;
@@ -81,17 +140,30 @@ function signedOut(message = "") {
   $("choose-best").onclick = null;
   if (dialog.open) dialog.close();
   if (guardDialog.open) guardDialog.close();
+  clearCredentials();
   $("guard-state").textContent = $("guard-error").textContent = $("guard-target").textContent = "";
   $("boot-state").textContent = $("boot-note").textContent = "";
   renderProfile();
-  source.value = search.value = password.value = "";
+  source.value = search.value = "";
   $("list").replaceChildren();
   $("target").textContent = $("current").textContent = $("current-details").textContent = "";
   notice();
-  reveal(false);
   $("initial").hidden = $("dashboard").hidden = true;
   $("login").hidden = false;
+  $("login-form").hidden = setup;
+  $("setup-form").hidden = !setup;
+  $("login-hint").hidden = false;
+  setError("login-success");
+  setError("copy-status");
   setError("login-error", message);
+  (setup ? $("setup-code") : password).focus();
+}
+
+function passwordSaved(setup) {
+  signedOut();
+  $("login-hint").hidden = true;
+  setError("login-success", setup ? "Пароль создан. Войдите в панель с новым паролем."
+    : "Пароль изменён. Все сеансы завершены. Войдите с новым паролем.");
 }
 
 function importForm(open) {
@@ -294,7 +366,9 @@ function renderGuard() {
 function renderControls() {
   const running = changeLocked();
   const locked = running || !homeReady();
-  $("update-check").disabled = $("update-install").disabled = locked || busy;
+  $("update-check").disabled = $("update-install").disabled = locked || !!busy;
+  $("change-password").disabled = running || !!busy;
+  if (running && passwordDialog.open) passwordDialog.close();
   $("probe-stop").disabled = !!state.update?.installing;
   const native = !!state.guard?.bootEnabled;
   $("renew").disabled = $("restore").disabled = running || guardProblem();
@@ -501,8 +575,9 @@ function askGuard(enabled, boot = false) {
 }
 
 function loading(action, value) {
-  busy = value;
+  busy = value && { action };
   const button = action === "login" ? $("login-form").querySelector(".primary")
+    : ownerFields[action] ? $(action + "-submit")
     : action === "import" ? $("import-form").querySelector(".primary")
     : action === "update/check" ? $("update-check") : action === "update/install" ? $("update-install")
     : action === "probe/stop" ? $("probe-stop") : $(action);
@@ -512,6 +587,15 @@ function loading(action, value) {
     control.classList.toggle("busy", value);
     if (control.tagName === "BUTTON") control.disabled = value;
   }
+  if (ownerFields[action]) {
+    $(action + "-form").setAttribute("aria-busy", String(value));
+    for (const id of ownerFields[action]) {
+      $(id).readOnly = $("show-" + id).disabled = value;
+      if (value) reveal(id, false);
+    }
+    if (action === "password") $("password-cancel").disabled = value;
+  }
+  if (value && state) $("change-password").disabled = $("update-check").disabled = $("update-install").disabled = true;
   if (!value && state) renderControls();
   if (value && action === "update/check") updateMessage("Проверяем обновления на GitHub…", false, true);
   if (value && action === "update/install") updateMessage("Запускаем установку…", false, true);
@@ -629,8 +713,15 @@ async function run(action, data, attempt = 0) {
   setError("login-error");
   setError("import-error");
   loading(action, true);
+  const task = busy;
   try {
     const result = await request(action, data, target);
+    if (busy !== task) return;
+    if (ownerFields[action]) {
+      passwordSaved(action === "setup");
+      updates?.postMessage("password-saved");
+      return;
+    }
     if (action !== "state" && action !== "login") updates?.postMessage("changed");
     if (action === "logout") {
       signedOut();
@@ -642,10 +733,22 @@ async function run(action, data, attempt = 0) {
       window.scrollTo(0, 0);
     }
   } catch (error) {
+    if (busy !== task) return;
     let message = error.status ? error.message : "Нет ответа от панели. Проверьте подключение к домашней сети и обновите страницу.";
     if (error.status === 401 && action !== "login") {
       if (state?.update?.installing && action !== "logout") reopenPanel();
-      else signedOut(action === "state" && !state ? "" : message);
+      else signedOut(action === "state" && !state ? "" : message, action === "state" && error.setupRequired);
+      return;
+    }
+    if (ownerFields[action]) {
+      if (action === "setup" && error.status === 409) {
+        signedOut(message);
+        return;
+      }
+      const proof = $(ownerFields[action][0]);
+      if (error.status === 403) proof.value = "";
+      if (!error.status) message = "Не удалось подтвердить сохранение пароля. Обновите страницу и проверьте вход с новым паролем.";
+      ownerError(action, message, error.status === 403 ? proof : null);
       return;
     }
     if (action === "update/install" && !error.status) {
@@ -676,9 +779,11 @@ async function run(action, data, attempt = 0) {
     // Reload the live view after a conflict or a failed restart. Never retry a write.
     if (refresh) {
       try {
-        if (!display(await request("state"))) return;
+        const next = await request("state");
+        if (busy !== task || !display(next)) return;
         if (!uncertainWrite && revision !== state.revision) updates?.postMessage("changed");
       } catch (refreshError) {
+        if (busy !== task) return;
         if (refreshError.status === 401) { signedOut(refreshError.message); return; }
         if (refreshError.status === 423) retryState(0);
         else message += " Проверьте статус Kill Switch ещё раз.";
@@ -693,6 +798,7 @@ async function run(action, data, attempt = 0) {
       window.scrollTo(0, 0);
     }
   } finally {
+    if (busy !== task) return;
     loading(action, false);
     if (action !== "state" || revision !== state?.revision || !state?.guard || state.update?.installing) {
       if (dialog.open) dialog.close();
@@ -706,12 +812,41 @@ async function run(action, data, attempt = 0) {
   }
 }
 
-$("show-password").onclick = () => reveal(password.type === "password");
+for (const id of ["password", ...ownerFields.setup, ...ownerFields.password]) {
+  const button = $("show-" + id);
+  button.dataset.subject = button.getAttribute("aria-label").replace(/^Показать /, "");
+  button.onclick = () => reveal(id, $(id).type === "password");
+}
+for (const action of Object.keys(ownerFields)) {
+  const form = $(action + "-form");
+  form.oninput = () => clearOwnerForm(action);
+  form.onsubmit = event => {
+    event.preventDefault();
+    submitOwner(action);
+  };
+}
+$("copy-command").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("setup-command").textContent);
+    setError("copy-status", "Команда скопирована.");
+  } catch {
+    setError("copy-status", "Выделите команду и скопируйте её вручную.");
+  }
+};
+$("change-password").onclick = () => {
+  if (busy || !state || changeLocked() || passwordDialog.open) return;
+  passwordDialog.showModal();
+  $("current-password").focus();
+};
+$("password-cancel").onclick = () => { if (busy?.action !== "password") passwordDialog.close(); };
+passwordDialog.oncancel = event => { if (busy?.action === "password") event.preventDefault(); };
+passwordDialog.onclose = () => clearOwnerForm("password", true);
 $("login-form").onsubmit = event => {
   event.preventDefault();
-  const value = password.value.trim();
+  if (busy || $("login-form").hidden || $("login").hidden) return;
+  const value = password.value;
   password.value = "";
-  reveal(false);
+  reveal("password", false);
   run("login", { password: value });
 };
 $("logout").onclick = () => run("logout", {});
@@ -795,10 +930,21 @@ $("reset").onclick = $("clear").onclick = () => {
   renderList();
   search.focus();
 };
-if (updates) updates.onmessage = synchronize;
+if (updates) updates.onmessage = event => {
+  if (event?.data !== "password-saved") return synchronize();
+  // An earlier dashboard read must not restore a session revoked in another tab.
+  if (busy) loading(busy.action, false);
+  syncPending = false;
+  passwordSaved(!$("setup-form").hidden);
+};
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) clearTimeout(pollTimer);
   else synchronize();
 });
-window.addEventListener("pageshow", event => { if (event.persisted) synchronize(); });
+window.addEventListener("pagehide", clearCredentials);
+window.addEventListener("pageshow", event => {
+  if (!event.persisted) return;
+  if (!state) run("state");
+  else synchronize();
+});
 run("state");

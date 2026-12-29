@@ -15,6 +15,7 @@ class Element {
     this.classList = { toggle() {}, add() {} };
   }
   set innerHTML(_) { throw new Error("untrusted HTML"); }
+  getAttribute(key) { return this[key] ?? null; }
   setAttribute(key, value) { this[key] = value; }
   querySelector(name) { return this[name] ??= new Element(); }
   replaceChildren(child) { this.child = child; }
@@ -40,13 +41,20 @@ const detected = {
 
 async function panel(...replies) {
   const el = {};
-  for (const [, tag, id] of html.matchAll(/<(\w+)\s+[^>]*?\bid="([^"]+)"/g)) el[id] = new Element(tag);
+  for (const [, tag, attrs, id, content] of html.matchAll(/<(\w+)\s+([^>]*?\bid="([^"]+)"[^>]*)>([^<]*)/g)) {
+    el[id] = new Element(tag);
+    el[id].hidden = /\shidden\b/.test(attrs);
+    el[id].type = attrs.match(/\btype="([^"]+)"/)?.[1];
+    el[id]["aria-label"] = attrs.match(/\baria-label="([^"]+)"/)?.[1];
+    el[id].textContent = content;
+  }
   el.row.content = { firstElementChild: { cloneNode: () => new Element("button") } };
   const document = {
     getElementById: id => el[id], createDocumentFragment: () => new Element(),
     addEventListener() {}, querySelectorAll: () => [],
   };
-  const requests = [], posts = [], pages = [], channel = { postMessage() {} };
+  const requests = [], posts = [], pages = [], notices = [];
+  const channel = { postMessage(value) { notices.push(value); } };
   const timers = new Map();
   let now = Date.now();
   class Clock extends Date { static now() { return now; } }
@@ -72,8 +80,9 @@ async function panel(...replies) {
     if (options.body) posts.push(JSON.parse(options.body));
     const reply = await replies.shift();
     if (!reply) throw new TypeError("offline");
+    if (reply === 204) return { ok: true, status: 204 };
     if (typeof reply === "number") return { ok: false, status: reply, json: () => ({ error: "Ошибка" }) };
-    if (reply.failure) return { ok: false, status: reply.failure, json: () => ({ error: reply.error }) };
+    if (reply.failure) return { ok: false, status: reply.failure, json: () => ({ error: reply.error, setupRequired: reply.setupRequired }) };
     if (url === "/api/update") return { ok: true, status: 200, json: () => reply };
     return { ok: true, status: url === "/api/update/install" ? 202 : 200, json: () => ({
       profile: detected, guard: reply, update: installed, bootMismatch: false, revision: String(requests.length), configured: true, backup: true,
@@ -81,12 +90,329 @@ async function panel(...replies) {
       ...(reply.guard ? reply : {}),
     }) };
   }
-  const window = { addEventListener() {}, scrollTo() {}, BroadcastChannel,
+  const window = { addEventListener(name, handler) { this[name] = handler; }, scrollTo() {}, BroadcastChannel,
     location: { search: "", replace(url) { pages.push(url); }, reload() { pages.push("reload"); } } };
-  vm.runInNewContext(script, { window, document, BroadcastChannel, fetch, AbortController, setTimeout, clearTimeout, Date: Clock });
+  const navigator = {};
+  vm.runInNewContext(script, { window, document, navigator, BroadcastChannel, fetch, AbortController, setTimeout, clearTimeout, Date: Clock });
   await settle();
-  return { el, requests, posts, channel, pages, tick, timers };
+  return { el, requests, posts, channel, notices, navigator, window, pages, tick, timers };
 }
+
+const fresh = { failure: 401, setupRequired: true, error: "Создайте пароль панели." };
+const code = "test-owner-only-0123456789";
+const chosen = "  Тест🗻пароля e\u0301  ";
+const submit = form => form.onsubmit({ preventDefault() {} });
+
+function fillSetup(el, next = chosen, confirm = next, proof = code) {
+  el["setup-code"].value = proof;
+  el["setup-password"].value = next;
+  el["setup-confirm"].value = confirm;
+}
+
+test("owner login preserves exact Unicode, outer spaces and legacy credentials", async () => {
+  for (const password of [chosen, "Ab".repeat(16), "🗻".repeat(128)]) {
+    const { el, requests, posts } = await panel(401, { ...withUpdate(installed), refreshable: true });
+    el.password.value = password;
+    el["show-password"].onclick();
+    assert.equal(el.password.type, "text");
+    submit(el["login-form"]);
+    await settle();
+    assert.deepEqual(posts, [{ password }]);
+    assert.equal(el.password.value, "");
+    assert.equal(el.password.type, "password");
+    assert.ok(!el.dashboard.hidden && el.login.hidden && !el.refresh.hidden && !el["update-check"].disabled);
+    assert.deepEqual(requests, ["GET /api/state", "POST /api/login"]);
+  }
+});
+
+test("owner setup is exclusive to a 401 with an explicit setup flag", async () => {
+  for (const reply of [fresh, 401, { ...fresh, setupRequired: "false" }, { ...fresh, failure: 503 }]) {
+    const { el, requests } = await panel(reply);
+    assert.ok(el.dashboard.hidden && !el.login.hidden);
+    assert.equal(el["login-form"].hidden, reply === fresh);
+    assert.equal(el["setup-form"]?.hidden, reply !== fresh);
+    assert.ok((reply === fresh ? el["setup-code"] : el.password).focused);
+    assert.deepEqual(requests, ["GET /api/state"]);
+  }
+});
+
+test("owner setup copies only the public command and keeps it readable without clipboard access", async () => {
+  const { el, navigator, requests } = await panel(fresh);
+  assert.ok(el["login-form"].hidden);
+  fillSetup(el);
+  const command = "cat /opt/etc/blanc-xkeen/setup-code";
+  const copied = [];
+  navigator.clipboard = { writeText(text) { copied.push(text); } };
+  await el["copy-command"].onclick();
+  assert.deepEqual(copied, [command]);
+  assert.match(el["copy-status"].textContent, /скопирована/i);
+  delete navigator.clipboard;
+  await el["copy-command"].onclick();
+  assert.equal(el["setup-command"].textContent, command);
+  assert.match(el["copy-status"].textContent, /вручную/i);
+  assert.deepEqual(requests, ["GET /api/state"]);
+});
+
+test("owner setup rejects invalid Unicode, missing proof, reused code and mismatches before posting", async () => {
+  const { el, requests } = await panel(fresh);
+  assert.ok(el["login-form"].hidden);
+  for (const [proof, next, confirm, field] of [
+    ["", chosen, chosen, "setup-code"], ["\u3000 ", chosen, chosen, "setup-code"],
+    [code, "🗻".repeat(14)], [code, "a".repeat(129)], [code, "\u3000".repeat(15)],
+    [code, chosen + "\x00"], [code, chosen + "\x7f"], [code, chosen + "\x9f"],
+    [code, chosen + "\ud800"], [code, code], [code, chosen, chosen.trim(), "setup-confirm"],
+  ]) {
+    fillSetup(el, next, confirm, proof);
+    submit(el["setup-form"]);
+    assert.ok(!el["setup-error"].hidden && el["setup-error"].textContent);
+    assert.equal(el[field || "setup-password"]["aria-invalid"], "true");
+    assert.deepEqual(requests, ["GET /api/state"]);
+  }
+});
+
+test("owner setup submits once, hides secrets and offers explicit sign-in after a bodyless 204", async () => {
+  for (const next of [chosen, "🗻".repeat(15), "🗻".repeat(128)]) {
+    const { el, requests, posts, notices } = await panel(fresh, 204, on);
+    assert.ok(el["login-form"].hidden);
+    fillSetup(el, next);
+    el["show-setup-code"].onclick();
+    assert.equal(el["setup-code"].type, "text");
+    submit(el["setup-form"]);
+    submit(el["setup-form"]);
+    assert.ok(el["setup-submit"].disabled);
+    await settle();
+    assert.deepEqual(posts, [{ code, newPassword: next, confirmPassword: next }]);
+    assert.deepEqual(requests, ["GET /api/state", "POST /api/setup"]);
+    assert.equal(notices.length, 1);
+    assert.ok(el.dashboard.hidden && el["setup-form"].hidden && !el["login-form"].hidden);
+    assert.ok(el.password.focused && el["login-error"].hidden && !el["login-success"].hidden);
+    assert.match(el["login-success"].textContent, /войдите/i);
+    for (const id of ["password", "setup-code", "setup-password", "setup-confirm"]) {
+      assert.equal(el[id].type, "password");
+      assert.equal(el[id].value, "");
+    }
+    el.password.value = next;
+    submit(el["login-form"]);
+    await settle();
+    assert.ok(!el.dashboard.hidden);
+    assert.deepEqual(posts[1], { password: next });
+  }
+});
+
+function fillChange(el, next = chosen, confirm = next, current = code) {
+  el["current-password"].value = current;
+  el["new-password"].value = next;
+  el["confirm-password"].value = confirm;
+}
+
+function openChange(el) {
+  assert.ok(el["change-password"] && !el["change-password"].disabled, "change action unavailable");
+  el["change-password"].onclick();
+  assert.ok(el["password-dialog"].open && el["current-password"].focused);
+  fillChange(el);
+}
+
+function assertChangeClosed(el) {
+  assert.ok(!el["password-dialog"].open);
+  for (const id of ["current-password", "new-password", "confirm-password"]) {
+    assert.equal(el[id].value, "");
+    assert.equal(el[id].type, "password");
+  }
+}
+
+test("owner change cancellation, Escape and logout clear every field and never save", async () => {
+  const { el, requests } = await panel(on, 204);
+  for (const close of [() => el["password-cancel"].onclick(), () => el["password-dialog"].close(), () => el.logout.onclick()]) {
+    openChange(el);
+    for (const id of ["current-password", "new-password", "confirm-password"]) {
+      el["show-" + id].onclick();
+      assert.equal(el[id].type, "text");
+      assert.match(el["show-" + id]["aria-label"], /скрыть/i);
+    }
+    close();
+    await settle();
+    assertChangeClosed(el);
+    submit(el["password-form"]);
+  }
+  assert.deepEqual(requests, ["GET /api/state", "POST /api/logout"]);
+});
+
+test("owner change checks confirmation and previous password, works without a WAN", async () => {
+  const { el, requests, posts } = await panel({ guard: on, profile: { arch: "mips-3.4", error: "Нет RCI" } }, 204);
+  openChange(el);
+  for (const [next, confirm, current] of [[code, code, code], ["short", "short", code],
+    [chosen, chosen.trim(), code], [chosen, chosen, ""]]) {
+    fillChange(el, next, confirm, current);
+    submit(el["password-form"]);
+    assert.ok(!el["password-error"].hidden);
+    assert.deepEqual(requests, ["GET /api/state"]);
+  }
+  const next = "🗻".repeat(128);
+  fillChange(el, next, next, chosen);
+  submit(el["password-form"]);
+  submit(el["password-form"]);
+  assert.ok(el["password-submit"].disabled && el["password-cancel"].disabled);
+  let blocked = false;
+  el["password-dialog"].oncancel({ preventDefault() { blocked = true; } });
+  assert.ok(blocked);
+  await settle();
+  assertChangeClosed(el);
+  assert.ok(el.dashboard.hidden && !el.login.hidden && !el["login-form"].hidden);
+  assert.match(el["login-success"].textContent, /пароль изменён/i);
+  assert.deepEqual(posts, [{ currentPassword: chosen, newPassword: next, confirmPassword: next }]);
+  assert.deepEqual(requests, ["GET /api/state", "POST /api/password"]);
+});
+
+test("owner failures retain the correct form, permit manual retry and never replay a write", async () => {
+  for (const change of [true, false]) {
+    const form = change ? "password" : "setup";
+    for (const [status, error] of [[403, "Неверные данные."], [422, "Пароли не совпадают."],
+      [423, "Панель занята."], [429, "Повторите через минуту."], [503, "Не удалось сохранить пароль."]]) {
+      const { el, tick, requests, notices } = await panel(change ? on : fresh, { failure: status, error }, 204);
+      if (change) openChange(el);
+      else fillSetup(el);
+      submit(el[form + "-form"]);
+      await settle();
+      assert.ok(change ? el["password-dialog"].open : !el["setup-form"].hidden);
+      assert.ok(!el[form + "-error"].hidden && el[form + "-error"].textContent.includes(error));
+      assert.ok(el["login-success"].hidden);
+      await tick(130000);
+      assert.deepEqual(requests, ["GET /api/state", "POST /api/" + form]);
+      assert.deepEqual(notices, []);
+      if (change) fillChange(el);
+      else fillSetup(el);
+      submit(el[form + "-form"]);
+      await settle();
+      assert.ok(!el["login-success"].hidden);
+      assert.deepEqual(requests, ["GET /api/state", "POST /api/" + form, "POST /api/" + form]);
+    }
+  }
+});
+
+test("owner stale setup or restarted service redirects to login without claiming a change", async () => {
+  for (const change of [true, false]) {
+    const { el, requests, notices } = await panel(change ? on : fresh, change ? 401 : 409);
+    if (change) openChange(el);
+    else fillSetup(el);
+    submit(el[change ? "password-form" : "setup-form"]);
+    await settle();
+    assertChangeClosed(el);
+    assert.ok(el["setup-form"].hidden && !el["login-form"].hidden && el.dashboard.hidden);
+    assert.ok(el["login-success"].hidden && !el["login-error"].hidden);
+    assert.equal(el["setup-password"].value, "");
+    assert.equal(requests.length, 2);
+    assert.deepEqual(notices, []);
+  }
+});
+
+test("owner interrupted response or unexpected 200 never implies success or another POST", async () => {
+  for (const change of [true, false]) {
+    for (const reply of [null, on]) {
+      const { el, requests, tick } = await panel(change ? on : fresh, reply);
+      if (change) openChange(el);
+      else fillSetup(el);
+      const action = change ? "password" : "setup";
+      submit(el[action + "-form"]);
+      await settle();
+      await tick(180000);
+      assert.ok(el["login-success"].hidden);
+      assert.match(el[action + "-error"].textContent, /не удалось подтвердить/i);
+      assert.equal(el[action + "-submit"].disabled, false);
+      assert.deepEqual(requests.filter(r => r.startsWith("POST")), ["POST /api/" + action]);
+    }
+  }
+});
+
+test("owner change is locked by a probe or update, including after another tab starts one", async () => {
+  for (const next of [withUpdate(installing), { guard: on, probe: { running: true, results: [] } }]) {
+    const { el, channel, requests } = await panel(on, next);
+    openChange(el);
+    channel.onmessage();
+    await settle();
+    assertChangeClosed(el);
+    assert.ok(el["change-password"].disabled);
+    el["change-password"].onclick();
+    submit(el["password-form"]);
+    assert.ok(!el["password-dialog"].open);
+    assert.deepEqual(requests, ["GET /api/state", "GET /api/state"]);
+  }
+});
+
+test("owner success in another tab clears credentials immediately and stale reads cannot restore access", async () => {
+  for (const setup of [false, true]) {
+    const first = await panel(setup ? fresh : on, 204);
+    if (setup) fillSetup(first.el);
+    else openChange(first.el);
+    submit(first.el[setup ? "setup-form" : "password-form"]);
+    await settle();
+    assert.equal(first.notices.length, 1);
+    const data = first.notices[0];
+    assert.ok(!JSON.stringify(data).includes(chosen) && !JSON.stringify(data).includes(code));
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const { el, channel, requests } = await panel(setup ? fresh : on, pending);
+    if (setup) fillSetup(el);
+    else {
+      openChange(el);
+      channel.onmessage();
+    }
+    channel.onmessage({ data });
+    assertChangeClosed(el);
+    assert.ok(el.dashboard.hidden && !el.login.hidden && el["setup-form"].hidden);
+    assert.equal(el["setup-code"].value, "");
+    assert.equal(el["setup-password"].value, "");
+    assert.equal(el["setup-confirm"].value, "");
+    finish(on);
+    await settle();
+    assert.ok(el.dashboard.hidden && !el["login-form"].hidden && !el["login-success"].hidden);
+    assert.ok(requests.every(r => r === "GET /api/state"));
+  }
+});
+
+test("owner navigation clears revealed fields and rechecks stale setup after a cached page returns", async () => {
+  for (const first of [fresh, on, 401]) {
+    const { el, requests, window } = await panel(first, 401);
+    const id = first === fresh ? "setup-password" : first === on ? "new-password" : "password";
+    if (first === on) openChange(el);
+    if (first === fresh) fillSetup(el);
+    el[id].value = chosen;
+    el["show-" + id].onclick();
+    window.pagehide?.({ persisted: true });
+    assert.equal(el[id].value, "");
+    assert.equal(el[id].type, "password");
+    assertChangeClosed(el);
+    assert.equal(el["setup-code"].value, "");
+    window.pageshow({ persisted: true });
+    await settle();
+    assert.ok(el.dashboard.hidden && el["setup-form"].hidden && !el["login-form"].hidden);
+    assert.ok(requests.every(r => r === "GET /api/state"));
+  }
+});
+
+test("owner and update submissions stay mutually exclusive while awaiting a reply", async () => {
+  for (const ownerFirst of [true, false]) {
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const { el, requests } = await panel(withUpdate(offered), pending);
+    if (ownerFirst) {
+      openChange(el);
+      submit(el["password-form"]);
+      assert.ok(el["update-check"].disabled && el["update-install"].disabled);
+      el["update-check"].onclick();
+      el["update-install"].onclick();
+      assert.ok(!el["update-confirm"].open);
+    } else {
+      el["update-check"].onclick();
+      assert.ok(el["change-password"].disabled);
+      el["change-password"].onclick();
+      assert.ok(!el["password-dialog"].open);
+    }
+    finish(ownerFirst ? 423 : on);
+    await settle();
+    assert.deepEqual(requests, ["GET /api/state", ownerFirst ? "POST /api/password" : "POST /api/update/check"]);
+    assert.ok(!el["change-password"].disabled && !el["update-check"].disabled);
+  }
+});
 
 function assertUnconfirmed(el) {
   el.dismiss.onclick();

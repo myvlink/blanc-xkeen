@@ -12,6 +12,8 @@
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v1.5"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><path d="M10.1 12.5a6 6 0 1 1 4 3.4L12 18H9v3H3v-4Z"/><circle cx="17" cy="8" r="1"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M15 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2h1"/></symbol>
     <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12Q12-3.5 22 12 12 27.5 2 12Z"/><circle cx="12" cy="12" r="3.2"/></symbol>
     <symbol id="i-hide" viewBox="0 0 24 24"><path d="m3 3 18 18M4.7 8.4Q3.3 9.9 2 12q7.2 11.2 15.1 5.2M9 5.8q7.1-2.4 13 6.2l-2.3 3.1M9.7 9.7a3.2 3.2 0 0 0 4.6 4.6"/></symbol>
     <symbol id="i-exit" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m-1-8h12m-5-5 5 5-5 5"/></symbol>
@@ -36,24 +38,55 @@
     <div class="cover">
       <div class="brand"><img src="/mark.svg" width="36" height="36" alt="">BlancVPN<span>XKeen</span></div>
     </div>
-    <form id="login-form">
+    <form id="login-form" method="post">
       <h1>Вход в панель</h1>
-      <p class="hint">Для управления локациями VPN нужен отдельный пароль, созданный при установке панели.</p>
+      <p class="hint" id="login-hint">Для управления локациями VPN введите отдельный пароль панели.</p>
+      <p id="login-success" role="status" hidden></p>
       <label for="password">Пароль панели</label>
       <div class="field">
         <svg class="icon"><use href="#i-lock"/></svg>
-        <input id="password" type="password" required maxlength="128" autocomplete="current-password" autocapitalize="off" spellcheck="false" placeholder="Введите пароль">
-        <button type="button" class="icon-only" id="show-password" aria-label="Показать пароль"><svg class="icon"><use href="#i-eye"/></svg></button>
+        <input id="password" name="password" type="password" required autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Введите пароль">
+        <button type="button" class="icon-only" id="show-password" aria-label="Показать пароль" aria-controls="password"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
       </div>
       <p id="login-error" role="alert" class="error" hidden></p>
       <button class="primary" type="submit">Войти</button>
+    </form>
+    <form id="setup-form" method="post" hidden novalidate>
+      <h1>Создайте пароль панели</h1>
+      <p class="hint" id="setup-hint">Чтобы получить одноразовый код, подключитесь к Entware по SSH и выполните команду.</p>
+      <div class="command">
+        <code id="setup-command" dir="ltr">cat /opt/etc/blanc-xkeen/setup-code</code>
+        <button type="button" id="copy-command" class="icon-only" aria-label="Скопировать команду" title="Скопировать команду"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
+      </div>
+      <p id="copy-status" role="status" hidden></p>
+      <label for="setup-code">Одноразовый код</label>
+      <div class="field">
+        <input id="setup-code" name="code" type="password" required autocomplete="one-time-code" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="setup-hint" placeholder="Вставьте код из Entware">
+        <button type="button" class="icon-only" id="show-setup-code" aria-label="Показать код" aria-controls="setup-code"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+      </div>
+      <label for="setup-password">Новый пароль</label>
+      <div class="field">
+        <input id="setup-password" name="newPassword" type="password" required autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="setup-rules">
+        <button type="button" class="icon-only" id="show-setup-password" aria-label="Показать новый пароль" aria-controls="setup-password"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+      </div>
+      <p class="hint rules" id="setup-rules">От 15 до 128 символов. Пробелы в начале и в конце учитываются.</p>
+      <label for="setup-confirm">Повторите новый пароль</label>
+      <div class="field">
+        <input id="setup-confirm" name="confirmPassword" type="password" required autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <button type="button" class="icon-only" id="show-setup-confirm" aria-label="Показать повтор пароля" aria-controls="setup-confirm"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+      </div>
+      <p id="setup-error" role="alert" class="error" hidden></p>
+      <button id="setup-submit" class="primary" type="submit">Создать пароль</button>
     </form>
   </main>
 
   <main id="dashboard" class="dashboard" hidden>
     <header>
       <div class="brand"><img src="/mark.svg" width="36" height="36" alt="">BlancVPN<span>XKeen</span></div>
-      <button id="logout" class="quiet"><svg class="icon"><use href="#i-exit"/></svg>Выйти</button>
+      <div class="actions account">
+        <button id="change-password" class="quiet" aria-label="Сменить пароль" title="Сменить пароль" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-key"/></svg><span>Сменить пароль</span></button>
+        <button id="logout" class="quiet" aria-label="Выйти" title="Выйти"><svg class="icon" aria-hidden="true"><use href="#i-exit"/></svg><span>Выйти</span></button>
+      </div>
     </header>
 
     <section class="hero" aria-labelledby="current">
@@ -192,6 +225,33 @@
       <svg class="icon right" aria-hidden="true"><use href="#i-next"/></svg>
     </button>
   </template>
+  <dialog id="password-dialog" aria-labelledby="password-title" aria-describedby="password-note">
+    <form id="password-form" method="post" novalidate>
+      <h2 id="password-title">Сменить пароль</h2>
+      <p class="hint" id="password-note">После смены пароля нужно будет снова войти в панель на всех устройствах.</p>
+      <label for="current-password">Текущий пароль</label>
+      <div class="field">
+        <input id="current-password" name="currentPassword" type="password" required autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" autofocus>
+        <button type="button" class="icon-only" id="show-current-password" aria-label="Показать текущий пароль" aria-controls="current-password"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+      </div>
+      <label for="new-password">Новый пароль</label>
+      <div class="field">
+        <input id="new-password" name="newPassword" type="password" required autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="password-rules">
+        <button type="button" class="icon-only" id="show-new-password" aria-label="Показать новый пароль" aria-controls="new-password"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+      </div>
+      <p class="hint rules" id="password-rules">От 15 до 128 символов. Пробелы в начале и в конце учитываются.</p>
+      <label for="confirm-password">Повторите новый пароль</label>
+      <div class="field">
+        <input id="confirm-password" name="confirmPassword" type="password" required autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <button type="button" class="icon-only" id="show-confirm-password" aria-label="Показать повтор пароля" aria-controls="confirm-password"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+      </div>
+      <p id="password-error" class="error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" class="secondary" id="password-cancel">Отмена</button>
+        <button type="submit" class="primary" id="password-submit">Сохранить пароль</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="confirm" aria-labelledby="question" aria-describedby="consequence">
     <h2 id="question"></h2>
     <p id="target" dir="auto"></p>
