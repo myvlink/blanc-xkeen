@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"debug/elf"
+	"encoding/binary"
 	"io"
 	"slices"
 	"strconv"
@@ -55,7 +57,7 @@ func controlSize(data []byte, version, abi string) int64 {
 
 // Never extract the incoming package or run a program from it for validation.
 // Bound the expanded size of each layer and read through the gzip checksum.
-func readIPKArchive(in io.Reader, limit int64, names []string, visit func(string, io.Reader) error) (int64, error) {
+func readIPKArchive(in io.Reader, limit int64, names []string, visit func(*tar.Header, io.Reader) error) (int64, error) {
 	gz, err := gzip.NewReader(in)
 	if err != nil {
 		return 0, errReleaseInvalid
@@ -78,7 +80,7 @@ func readIPKArchive(in io.Reader, limit int64, names []string, visit func(string
 			if h.Typeflag != tar.TypeDir || h.Size != 0 {
 				return 0, errReleaseInvalid
 			}
-		} else if h.Typeflag != tar.TypeReg || h.Size <= 0 || h.Size > limit || visit(h.Name, tr) != nil {
+		} else if h.Typeflag != tar.TypeReg || h.Size <= 0 || h.Size > limit || visit(h, tr) != nil {
 			return 0, errReleaseInvalid
 		}
 	}
@@ -90,16 +92,76 @@ func readIPKArchive(in io.Reader, limit int64, names []string, visit func(string
 	return limit + 1 - raw.N, nil
 }
 
-func checkELF(in io.Reader, abi string) error {
-	// EI_CLASS, EI_DATA and e_machine also distinguish both MIPS byte orders.
-	var h [20]byte
-	if _, err := io.ReadFull(in, h[:]); err != nil || string(h[:4]) != "\x7fELF" {
+// Read only the ELF and program headers, directly from the bounded tar
+// member. Normalize ELF32 offsets to uint64 before checking any arithmetic.
+func checkELF(in io.Reader, size uint64, abi string) error {
+	var order binary.ByteOrder = binary.LittleEndian
+	var h elf.Header64
+	class, data, machine := elf.ELFCLASS64, elf.ELFDATA2LSB, elf.EM_AARCH64
+	headerSize, progSize := uint16(64), uint16(56)
+	switch abi {
+	case "aarch64-3.10":
+		if binary.Read(in, order, &h) != nil {
+			return errReleaseInvalid
+		}
+	case "mips-3.4", "mipsel-3.4":
+		class, machine = elf.ELFCLASS32, elf.EM_MIPS
+		headerSize, progSize = 52, 32
+		if abi == "mips-3.4" {
+			order, data = binary.BigEndian, elf.ELFDATA2MSB
+		}
+		var small elf.Header32
+		if binary.Read(in, order, &small) != nil {
+			return errReleaseInvalid
+		}
+		h = elf.Header64{Ident: small.Ident, Type: small.Type, Machine: small.Machine, Version: small.Version,
+			Entry: uint64(small.Entry), Phoff: uint64(small.Phoff), Ehsize: small.Ehsize,
+			Phentsize: small.Phentsize, Phnum: small.Phnum}
+	default:
 		return errReleaseInvalid
 	}
-	want := map[string][4]byte{
-		"aarch64-3.10": {2, 1, 183, 0}, "mips-3.4": {1, 2, 0, 8}, "mipsel-3.4": {1, 1, 8, 0},
+	tableSize := uint64(h.Phnum) * uint64(h.Phentsize)
+	if string(h.Ident[:4]) != elf.ELFMAG || h.Ident[elf.EI_CLASS] != byte(class) || h.Ident[elf.EI_DATA] != byte(data) ||
+		h.Ident[elf.EI_VERSION] != byte(elf.EV_CURRENT) || h.Version != uint32(elf.EV_CURRENT) ||
+		h.Type != uint16(elf.ET_EXEC) || h.Machine != uint16(machine) || h.Entry == 0 || h.Entry%4 != 0 ||
+		h.Ehsize != headerSize || h.Phentsize != progSize || tableSize == 0 || tableSize > 64<<10 ||
+		h.Phoff < uint64(headerSize) || h.Phoff > size || tableSize > size-h.Phoff {
+		return errReleaseInvalid
 	}
-	if !supportedReleaseArch(abi) || [4]byte{h[4], h[5], h[18], h[19]} != want[abi] {
+	if _, err := io.CopyN(io.Discard, in, int64(h.Phoff)-int64(headerSize)); err != nil {
+		return errReleaseInvalid
+	}
+	foundEntry := false
+	for range h.Phnum {
+		var p elf.Prog64
+		if class == elf.ELFCLASS64 {
+			if binary.Read(in, order, &p) != nil {
+				return errReleaseInvalid
+			}
+		} else {
+			var small elf.Prog32
+			if binary.Read(in, order, &small) != nil {
+				return errReleaseInvalid
+			}
+			p = elf.Prog64{Type: small.Type, Flags: small.Flags, Off: uint64(small.Off), Vaddr: uint64(small.Vaddr),
+				Filesz: uint64(small.Filesz), Memsz: uint64(small.Memsz), Align: uint64(small.Align)}
+		}
+		if p.Off > size || p.Filesz > size-p.Off || p.Type == uint32(elf.PT_INTERP) || p.Type == uint32(elf.PT_DYNAMIC) {
+			return errReleaseInvalid
+		}
+		if p.Type != uint32(elf.PT_LOAD) {
+			continue
+		}
+		if p.Filesz > p.Memsz || p.Memsz > ^uint64(0)-p.Vaddr || class == elf.ELFCLASS32 && p.Vaddr+p.Memsz > 1<<32 ||
+			p.Align > 1 && (p.Align&(p.Align-1) != 0 || p.Off%p.Align != p.Vaddr%p.Align) {
+			return errReleaseInvalid
+		}
+		// The first instruction must be backed by bytes in the file, not BSS.
+		if p.Flags&uint32(elf.PF_X) != 0 && p.Filesz >= 4 && h.Entry >= p.Vaddr && h.Entry-p.Vaddr <= p.Filesz-4 {
+			foundEntry = true
+		}
+	}
+	if !foundEntry {
 		return errReleaseInvalid
 	}
 	return nil
@@ -107,16 +169,16 @@ func checkELF(in io.Reader, abi string) error {
 
 func checkUpdatePackage(in io.Reader, version, abi string) (int64, error) {
 	var installed, expanded int64
-	_, err := readIPKArchive(in, maxReleasePackage+maxControlFiles, ipkFiles, func(name string, r io.Reader) error {
-		switch name {
+	_, err := readIPKArchive(in, maxReleasePackage+maxControlFiles, ipkFiles, func(h *tar.Header, r io.Reader) error {
+		switch h.Name {
 		case "./debian-binary":
 			b, err := io.ReadAll(io.LimitReader(r, 5))
 			if err != nil || string(b) != "2.0\n" {
 				return errReleaseInvalid
 			}
 		case "./control.tar.gz":
-			_, err := readIPKArchive(r, maxControlFiles, ipkControl, func(file string, body io.Reader) error {
-				if file == "./control" {
+			_, err := readIPKArchive(r, maxControlFiles, ipkControl, func(file *tar.Header, body io.Reader) error {
+				if file.Name == "./control" {
 					raw, err := io.ReadAll(body)
 					if err != nil {
 						return err
@@ -127,9 +189,9 @@ func checkUpdatePackage(in io.Reader, version, abi string) (int64, error) {
 			})
 			return err
 		case "./data.tar.gz":
-			n, err := readIPKArchive(r, maxPanelFiles, ipkData, func(file string, body io.Reader) error {
-				if file == "./opt/sbin/blanc-xkeen" {
-					return checkELF(body, abi)
+			n, err := readIPKArchive(r, maxPanelFiles, ipkData, func(file *tar.Header, body io.Reader) error {
+				if file.Name == "./opt/sbin/blanc-xkeen" {
+					return checkELF(body, uint64(file.Size), abi)
 				}
 				return nil
 			})

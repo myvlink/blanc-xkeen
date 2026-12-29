@@ -410,3 +410,17 @@ func TestUpdateRefusesChangedDiskPackageBeforeInstall(t *testing.T) {
 		t.Fatalf("wrong result: %v", err)
 	}
 }
+
+func TestUpdateSignedTruncatedProgramNeverInstalls(t *testing.T) {
+	w := testUpdater(t)
+	if err := os.Mkdir(w.dir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	files := fixtureFiles(fixtureABI)
+	files[10].data = files[10].data[:20]
+	w.sign(fixtureIPK(t, fixtureABI, files, nil))
+	err := w.u.system.upgrade(nil, w.request())
+	if w.installs != 0 || err != errReleaseInvalid {
+		t.Fatalf("install count = %d, result = %v", w.installs, err)
+	}
+}

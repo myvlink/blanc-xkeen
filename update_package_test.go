@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -52,15 +53,53 @@ func fixtureArchive(t *testing.T, files []testEntry) (string, int) {
 	return out.String(), raw.Len()
 }
 
-func fixtureFiles(abi string) []testEntry {
-	elf := []byte("\x7fELF\x02\x01" + strings.Repeat("\x00", 58))
-	elf[18] = 183
-	switch abi {
-	case "mips-3.4":
-		elf[4], elf[5], elf[18], elf[19] = 1, 2, 0, 8
-	case "mipsel-3.4":
-		elf[4], elf[18] = 1, 8
+// Minimal ELF executable with one file-backed RX load segment. The code
+// starts immediately after its program header in both ELF classes.
+func fixtureELF(abi string) []byte {
+	var order binary.ByteOrder = binary.LittleEndian
+	data := make([]byte, 128)
+	copy(data, "\x7fELF\x01\x01\x01")
+	if abi == "mips-3.4" {
+		order = binary.BigEndian
+		data[5] = 2
 	}
+	order.PutUint16(data[16:], 2)
+	order.PutUint32(data[20:], 1)
+	if abi == fixtureABI {
+		data[4] = 2
+		order.PutUint16(data[18:], 183)
+		order.PutUint64(data[24:], 0x10000+120)
+		order.PutUint64(data[32:], 64)
+		order.PutUint16(data[52:], 64)
+		order.PutUint16(data[54:], 56)
+		order.PutUint16(data[56:], 1)
+		order.PutUint32(data[64:], 1)
+		order.PutUint32(data[68:], 5)
+		order.PutUint64(data[80:], 0x10000)
+		order.PutUint64(data[96:], 128)
+		order.PutUint64(data[104:], 144)
+		order.PutUint64(data[112:], 4096)
+		order.PutUint32(data[120:], 0xd65f03c0)
+	} else {
+		order.PutUint16(data[18:], 8)
+		order.PutUint32(data[24:], 0x10000+84)
+		order.PutUint32(data[28:], 52)
+		order.PutUint16(data[40:], 52)
+		order.PutUint16(data[42:], 32)
+		order.PutUint16(data[44:], 1)
+		order.PutUint32(data[52:], 1)
+		order.PutUint32(data[60:], 0x10000)
+		order.PutUint32(data[68:], 128)
+		order.PutUint32(data[72:], 144)
+		order.PutUint32(data[76:], 5)
+		order.PutUint32(data[80:], 4096)
+		order.PutUint32(data[84:], 0x03e00008)
+	}
+	return data
+}
+
+func fixtureFiles(abi string) []testEntry {
+	elf := fixtureELF(abi)
 	return []testEntry{
 		{"./", "", 0755}, {"./opt/", "", 0755}, {"./opt/etc/", "", 0755},
 		{"./opt/etc/init.d/", "", 0755}, {"./opt/etc/ndm/", "", 0755},
@@ -321,5 +360,45 @@ func TestUpdateBackupOptionalStateAndGuardLock(t *testing.T) {
 	}
 	if err := backupPanel(root, t.TempDir(), fixtureABI); err == nil {
 		t.Fatal("snapshotted state while guard was writing")
+	}
+}
+
+func TestUpdateRejectsInvalidELFLayout(t *testing.T) {
+	for _, tc := range []struct {
+		name, abi string
+		offset    int
+		value     byte
+	}{
+		{"not executable", fixtureABI, 16, 1},
+		{"ident version", fixtureABI, 6, 0},
+		{"version", fixtureABI, 20, 0},
+		{"bad header size", fixtureABI, 52, 20},
+		{"program table before end of header", fixtureABI, 32, 32},
+		{"overflowing table offset", fixtureABI, 39, 255},
+		{"wrong program header size", fixtureABI, 54, 24},
+		{"no program headers", fixtureABI, 56, 0},
+		{"program table extends past file", fixtureABI, 56, 2},
+		{"missing load segment", fixtureABI, 64, 4},
+		{"non executable load", fixtureABI, 68, 4},
+		{"overflowing load offset", fixtureABI, 79, 255},
+		{"truncated segment", fixtureABI, 96, 129},
+		{"file larger than memory", fixtureABI, 104, 127},
+		{"entry in zero fill", fixtureABI, 24, 128},
+		{"entry before load", fixtureABI, 26, 0},
+		{"mips program table out of bounds", "mips-3.4", 45, 4},
+		{"mips truncated segment", "mips-3.4", 71, 129},
+		{"mipsel entry out of bounds", "mipsel-3.4", 24, 128},
+		{"mipsel wrong byte order", "mipsel-3.4", 5, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := fixtureFiles(tc.abi)
+			bin := []byte(files[10].data)
+			bin[tc.offset] = tc.value
+			files[10].data = string(bin)
+			pkg := fixtureIPK(t, tc.abi, files, nil)
+			if _, err := checkUpdatePackage(bytes.NewReader(pkg), fixtureNext, tc.abi); err != errReleaseInvalid {
+				t.Fatalf("invalid executable accepted: %v", err)
+			}
+		})
 	}
 }
