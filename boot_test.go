@@ -2,9 +2,12 @@ package main
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+var trialProfile = routerProfile{Bridge: "br0", Address: "192.168.1.1", Prefix: 24, Policy: "Policy0", PolicyName: "Xkeen", Mark: "ffffaaa", Table4: 4096, Table6: 4096, WAN: "PPPoE0"}
 
 const trialRunning = "\x1b[K! $$$ Last change: time\r\nsystem\r\n    name router\r\n!\r\nip policy Policy0\r\n    description Xkeen\r\n    permit global PPPoE0\r\n!\r\nip policy Policy2\r\n    description Ethernet\r\n    permit global PPPoE0\r\n!\r\n\x1b[K"
 
@@ -12,16 +15,16 @@ func trialLocked(s string) string {
 	return strings.Replace(s, "    permit global PPPoE0", "    no permit global PPPoE0", 1)
 }
 func TestBootConfigScope(t *testing.T) {
-	before, err := parseBootConfig(trialRunning)
+	before, err := parseBootConfig(policyLines(trialRunning), trialProfile)
 	if err != nil || before.locked {
 		t.Fatal(err)
 	}
-	after, err := parseBootConfig(trialLocked(strings.Replace(trialRunning, "time", "other", 1)))
+	after, err := parseBootConfig(policyLines(trialLocked(strings.Replace(trialRunning, "time", "other", 1))), trialProfile)
 	if err != nil || !after.locked || before.rest != after.rest {
 		t.Fatal("wrong delta")
 	}
 	for _, bad := range []string{"", strings.Replace(trialRunning, "Xkeen", "Ethernet", 1), strings.Replace(trialRunning, "PPPoE0", "PPPoE2", 1), strings.Replace(trialRunning, "    description Xkeen", "    description Xkeen\n    permit auto", 1), trialRunning + trialRunning} {
-		if _, err := parseBootConfig(bad); err == nil {
+		if _, err := parseBootConfig(policyLines(bad), trialProfile); err == nil {
 			t.Fatal("accepted unsafe policy")
 		}
 	}
@@ -37,8 +40,16 @@ func TestBootOnlyDeliberateSave(t *testing.T) {
 			if scenario == "otherPolicy" {
 				running = strings.Replace(running, "Xkeen", "Ordinary", 1)
 			}
-			g := &Guard{dir: t.TempDir()}
+			g, fixture := guardTest(t)
+			p := trialProfile
+			p.Arch, p.URL = entwareArch(runtime.GOARCH), "https://192.168.1.1:9443"
+			writeConfigFile(t, g.xkeen, "name_policy=xkeen\ntable_id=111\ntable_mark=0x111\n")
+			writeConfigFile(t, g.path(), "ffffaaa\n")
+			writeConfigFile(t, g.bootPath(), "Policy0 PPPoE0\n")
 			g.run = func(_ string, bin string, args ...string) (string, error) {
+				if bin == "/opt/sbin/ip" {
+					return fixture.run("", bin, args...)
+				}
 				if bin != "/bin/ndmc" {
 					t.Fatal(bin)
 				}
@@ -76,15 +87,20 @@ func TestBootOnlyDeliberateSave(t *testing.T) {
 				}
 				return nil
 			}
-			err := g.changeBootPolicy(true, check)
+			change := func(enable bool) error {
+				a, _ := parseBootConfig(policyLines(running), p)
+				b, _ := parseBootConfig(policyLines(startup), p)
+				return g.changeBootPolicy(p, enable, [2]bootConfig{a, b}, check)
+			}
+			err := change(true)
 			if scenario == "normal" {
 				if err != nil || saves != 1 || writes != 1 || startup != trialLocked(trialRunning) {
 					t.Fatal("enable", err)
 				}
-				if g.changeBootPolicy(true, check) != nil || saves != 1 {
+				if change(true) != nil || saves != 1 {
 					t.Fatal("unnecessary flash write")
 				}
-				if g.changeBootPolicy(false, check) != nil || saves != 2 || startup != trialRunning {
+				if change(false) != nil || saves != 2 || startup != trialRunning {
 					t.Fatal("disable")
 				}
 			} else {
@@ -130,7 +146,7 @@ func TestBootRoutes(t *testing.T) {
 			}
 			return "192.168.1.0/24 dev br0 scope link", nil
 		}
-		if (g.checkBootRoutes("ffffaaa") == nil) != (bad == "") {
+		if (g.checkBootRoutes(trialProfile, true) == nil) != (bad == "") {
 			t.Fatalf("route case %q", bad)
 		}
 	}
@@ -159,7 +175,25 @@ func TestBootDirectRules(t *testing.T) {
 		}
 		return "", nil
 	}
-	if g.direct("ffffaaa", true) != nil || writes != 2 {
+	direct := func(mark string, repair bool) error {
+		saved := trialProfile.guardBinding()
+		saved.Pending = "ffffaac"
+		scripts, err := g.directPlan(saved, mark)
+		if err != nil {
+			return err
+		}
+		if scripts == [2]string{} {
+			return nil
+		}
+		if !repair {
+			return errBootDirect
+		}
+		if err = g.applyDirect(scripts, true); err != nil {
+			return err
+		}
+		return g.applyDirect(scripts, false)
+	}
+	if direct("ffffaaa", true) != nil || writes != 2 {
 		t.Fatal("install")
 	}
 	for _, f := range guardFamilies {
@@ -171,17 +205,17 @@ func TestBootDirectRules(t *testing.T) {
 			t.Fatal("unsafe scope")
 		}
 	}
-	if g.direct("ffffaaa", false) != nil || g.direct("ffffaaa", true) != nil || writes != 2 {
+	if direct("ffffaaa", false) != nil || direct("ffffaaa", true) != nil || writes != 2 {
 		t.Fatal("idempotence")
 	}
-	if g.direct("ffffaac", true) != nil || writes != 4 {
+	if direct("ffffaac", true) != nil || writes != 4 {
 		t.Fatal("rotation")
 	}
-	if g.direct("", true) != nil || writes != 6 {
+	if direct("", true) != nil || writes != 6 {
 		t.Fatal("remove")
 	}
 	tables[guardFamilies[0].bin] = "-A PREROUTING -j ACCEPT -m comment --comment BLANC_DIRECT\n"
-	if g.direct("ffffaaa", true) == nil || writes != 6 {
+	if direct("ffffaaa", true) == nil || writes != 6 {
 		t.Fatal("overwrote foreign rule")
 	}
 }
@@ -242,20 +276,35 @@ func TestBootLocalRoute(t *testing.T) {
 			wrote++
 			return "", nil
 		}
-		if g.localProxyRoute(mode, true, false) == nil || wrote != 0 {
+		local := func(mode string, want, repair bool) error {
+			cmds, err := g.proxyPlan(mode, "br0", want)
+			if err != nil {
+				return err
+			}
+			if len(cmds) != 0 && !repair {
+				return errBootLocal
+			}
+			for _, cmd := range cmds {
+				if _, err := g.run("", "/opt/sbin/ip", cmd...); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if local(mode, true, false) == nil || wrote != 0 {
 			t.Fatal("missing rule was accepted")
 		}
-		if err := g.localProxyRoute(mode, true, true); err != nil || wrote != 2 {
+		if err := local(mode, true, true); err != nil || wrote != 2 {
 			t.Fatal("install", err)
 		}
-		if err := g.localProxyRoute(mode, true, false); err != nil || wrote != 2 {
+		if err := local(mode, true, false); err != nil || wrote != 2 {
 			t.Fatal("verify", err)
 		}
-		if err := g.localProxyRoute(mode, false, true); err != nil || wrote != 4 || rule != "" || route != "" {
+		if err := local(mode, false, true); err != nil || wrote != 4 || rule != "" || route != "" {
 			t.Fatal("remove", err)
 		}
 		route = "default dev ppp0"
-		if g.localProxyRoute(mode, true, true) == nil || wrote != 4 {
+		if local(mode, true, true) == nil || wrote != 4 {
 			t.Fatal("conflict with foreign table")
 		}
 	}
@@ -263,7 +312,7 @@ func TestBootLocalRoute(t *testing.T) {
 
 func TestDirectFastNAT(t *testing.T) {
 	for _, f := range guardFamilies {
-		rules := f.directRules("ffffaaa")
+		rules := f.directRules("br0", "ffffaaa")
 		if len(rules) != 8 {
 			t.Fatal("missing selective PPE rules")
 		}
@@ -274,17 +323,17 @@ func TestDirectFastNAT(t *testing.T) {
 			}
 		}
 		header := "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
-		if old, e := f.directSnapshot(header + strings.Join(rules[:4], "\n")); e != nil || len(old) != 4 {
+		if old, e := f.directSnapshot(header+strings.Join(rules[:4], "\n"), trialProfile.guardBinding()); e != nil || len(old) != 4 {
 			t.Fatal("cannot upgrade existing rules")
 		}
 		legacy := "-A POSTROUTING -m connmark --mark 0xffffaaa -m mark --mark 0x0 -m conntrack --ctdir ORIGINAL -m set --match-set user_exclude" + f.suffix + " dst -m comment --comment BLANC_DIRECT_CT -j CONNMARK --set-xmark 0x0/0xffffffff"
-		if old, e := f.directSnapshot(header + legacy); e != nil || len(old) != 1 {
+		if old, e := f.directSnapshot(header+legacy, trialProfile.guardBinding()); e != nil || len(old) != 1 {
 			t.Fatal("lost 1.4.1 upgrade path")
 		}
-		if _, e := f.directSnapshot(header + strings.Replace(legacy, "--ctdir ORIGINAL", "--ctdir REPLY", 1)); e == nil {
+		if _, e := f.directSnapshot(header+strings.Replace(legacy, "--ctdir ORIGINAL", "--ctdir REPLY", 1), trialProfile.guardBinding()); e == nil {
 			t.Fatal("incorrectly accepted altered legacy rule")
 		}
-		if _, e := f.directSnapshot(header + strings.Replace(rules[4], "--ctdir ORIGINAL", "--ctdir REPLY", 1)); e == nil {
+		if _, e := f.directSnapshot(header+strings.Replace(rules[4], "--ctdir ORIGINAL", "--ctdir REPLY", 1), trialProfile.guardBinding()); e == nil {
 			t.Fatal("foreign PPE rule accepted")
 		}
 	}

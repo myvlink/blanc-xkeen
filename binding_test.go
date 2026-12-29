@@ -1,0 +1,960 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The HTTP and process boundaries are simulated. Keep a real locked state
+// directory and apply the submitted xtables inputs to independent snapshots.
+type guardDevice struct {
+	*routerFixture
+	g                                             *Guard
+	filter, mangle, tested, route, rule           [2]string
+	bridge, policy, wan, mark, startup, failWrite string
+	table                                         [2]string
+	writes                                        []string
+	commands                                      []string
+	before                                        func(command string)
+}
+
+func testGuardDevice(t *testing.T) *guardDevice {
+	t.Helper()
+	f := testRouter(t)
+	f.running = strings.Replace(f.running, "no permit global", "permit global", 1)
+	f.script("name_policy=xkeen\ntable_id=111\ntable_mark=0x111\n")
+	d := &guardDevice{routerFixture: f, bridge: "br5", policy: "Policy7", table: [2]string{"4103", "7103"}, wan: "GigabitEthernet0/Vlan2", mark: "1a2b", startup: f.running}
+	d.g = &Guard{dir: t.TempDir(), transport: f, run: d.run, sysNet: f.d.sysNet, xkeen: f.d.xkeen}
+	for i := range d.filter {
+		d.filter[i] = guardBase + guardEstablished
+		d.mangle[i] = "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
+	}
+	return d
+}
+
+func (d *guardDevice) run(stdin, name string, args ...string) (string, error) {
+	d.t.Helper()
+	cmd := name + " " + strings.Join(args, " ")
+	d.commands = append(d.commands, cmd)
+	if d.before != nil {
+		d.before(cmd)
+	}
+	write := func() error {
+		d.writes = append(d.writes, cmd)
+		if d.failWrite == cmd {
+			return errors.New("secret-failure")
+		}
+		return nil
+	}
+	switch cmd {
+	case "/opt/sbin/ip -o -4 addr show", "/bin/ndmc -c show running-config":
+		return d.routerFixture.run(stdin, name, args...)
+	case "/bin/ndmc -c more startup-config":
+		return d.startup, nil
+	case "/bin/ndmc -c ip policy " + d.policy + " no permit global " + d.wan:
+		if err := write(); err != nil {
+			return "", err
+		}
+		d.running = strings.Replace(d.running, "    permit global "+d.wan, "    no permit global "+d.wan, 1)
+		return "ok", nil
+	case "/bin/ndmc -c ip policy " + d.policy + " permit global " + d.wan:
+		if err := write(); err != nil {
+			return "", err
+		}
+		d.running = strings.Replace(d.running, "    no permit global "+d.wan, "    permit global "+d.wan, 1)
+		return "ok", nil
+	case "/bin/ndmc -c copy running-config startup-config":
+		if err := write(); err != nil {
+			return "", err
+		}
+		d.startup = d.running
+		return "ok", nil
+	}
+	if name == "/opt/sbin/ip" && len(args) >= 3 {
+		i := slices.Index([]string{"-4", "-6"}, args[0])
+		if i < 0 {
+			d.t.Fatalf("unexpected family: %v", args)
+		}
+		table := d.table[i]
+		switch strings.Join(args[1:], " ") {
+		case "rule show":
+			return "0: from all lookup local\n99: from all fwmark 0x111 lookup 111\n100: from all fwmark 0x" + d.mark + " lookup " + table + "\n101: from all fwmark 0x" + d.mark + " blackhole\n" + d.rule[i], nil
+		case "route show table " + table:
+			if strings.Contains(d.running, "no permit global "+d.wan) {
+				return "10.13.6.0/23 dev br5 scope link metric 1000", nil
+			}
+			return "default dev ppp2", nil
+		case "route show table 43111":
+			return d.route[i], nil
+		case "route show table 111":
+			return "local default dev lo scope host\n", nil
+		case "route add local default dev lo table 43111 proto 199":
+			if err := write(); err != nil {
+				return "", err
+			}
+			d.route[i] = []string{"local default dev lo proto 199 scope host", "local default dev lo proto 199 metric 1024 pref medium"}[i]
+			return "", nil
+		case "rule add pref 110 iif " + d.bridge + " fwmark 0x111 lookup 43111":
+			if err := write(); err != nil {
+				return "", err
+			}
+			d.rule[i] = "110: from all fwmark 0x111 iif " + d.bridge + " lookup 43111\n"
+			return "", nil
+		case "rule del pref 110 iif " + d.bridge + " fwmark 0x111 lookup 43111":
+			if err := write(); err != nil {
+				return "", err
+			}
+			d.rule[i] = ""
+			return "", nil
+		case "route del local default dev lo table 43111 proto 199":
+			if err := write(); err != nil {
+				return "", err
+			}
+			d.route[i] = ""
+			return "", nil
+		}
+	}
+	if name == "/opt/sbin/ipset" && len(args) == 6 && args[0] == "create" && args[5] == "-exist" {
+		return "", write()
+	}
+	for i, bin := range []string{"/opt/sbin/iptables", "/opt/sbin/ip6tables"} {
+		switch cmd {
+		case bin + " -w -t filter -S":
+			return d.filter[i], nil
+		case bin + " -w -t mangle -S":
+			return d.mangle[i], nil
+		case bin + "-restore --test --noflush":
+			d.tested[i] = stdin
+			return "", nil
+		case bin + "-restore --noflush":
+			if stdin == "" || d.tested[i] != stdin || !strings.HasSuffix(stdin, "\nCOMMIT\n") {
+				d.t.Fatalf("unsafe commit: %q", stdin)
+			}
+			if err := write(); err != nil {
+				return "", err
+			}
+			if strings.HasPrefix(stdin, "*filter\n") {
+				if strings.Contains(stdin, "-X BLANC_GUARD") {
+					d.filter[i] = guardBase + guardEstablished
+				} else {
+					d.filter[i] = guardHeader
+					var body string
+					for line := range strings.SplitSeq(stdin, "\n") {
+						if tail, ok := strings.CutPrefix(line, "-I FORWARD 1 "); ok {
+							d.filter[i] += "-A FORWARD " + tail + "\n" + guardEstablished
+						} else if strings.HasPrefix(line, "-A BLANC_GUARD ") {
+							body += line + "\n"
+						}
+					}
+					d.filter[i] += body
+				}
+			} else if strings.HasPrefix(stdin, "*mangle\n") {
+				for line := range strings.SplitSeq(stdin, "\n") {
+					if tail, ok := strings.CutPrefix(line, "-D "); ok {
+						d.mangle[i] = strings.Replace(d.mangle[i], "-A "+tail+"\n", "", 1)
+					} else if strings.HasPrefix(line, "-A ") {
+						d.mangle[i] += line + "\n"
+					}
+				}
+			} else {
+				d.t.Fatalf("wrong script %q", stdin)
+			}
+			return "", nil
+		}
+	}
+	d.t.Fatalf("unexpected command %q", cmd)
+	return "", errors.New("unexpected command")
+}
+
+func (d *guardDevice) cli(action string, want int) string {
+	d.t.Helper()
+	var out, stderr bytes.Buffer
+	if code := d.g.command([]string{action}, &out, &stderr); code != want || strings.Contains(out.String()+stderr.String(), "secret-") {
+		d.t.Fatalf("%s: code %d (want %d), output %q, error %q", action, code, want, out.String(), stderr.String())
+	}
+	return out.String()
+}
+
+func (d *guardDevice) marker(file string) string {
+	d.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(d.g.dir, file))
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func (d *guardDevice) noWrites() {
+	d.t.Helper()
+	if len(d.writes) != 0 {
+		d.t.Fatalf("unexpected mutations: %q", d.writes)
+	}
+}
+
+func TestGuardUsesVerifiedHomeAndPolicy(t *testing.T) {
+	d := testGuardDevice(t)
+	d.fail = "ndmc" // A simple provider is not required for filter protection.
+	d.cli("on", 0)
+	for i, body := range []string{guardV4, guardV6} {
+		want := strings.NewReplacer("br0", "br5", "ffffaaa", "1a2b").Replace(guardHeader + guardJump + guardEstablished + body)
+		if d.filter[i] != want {
+			t.Fatalf("wrong bridge or policy: %s", d.filter[i])
+		}
+	}
+	intent := d.marker("guard.enabled")
+	for _, field := range []string{"br5", "Policy7", "Xkeen", "1a2b", "4103", "7103", "10.13.6.9"} {
+		if !strings.Contains(intent, field) {
+			t.Fatalf("missing proof for %q in %q", field, intent)
+		}
+	}
+	if strings.Contains(intent, "secret-") || strings.Contains(intent, "GigabitEthernet") {
+		t.Fatal("unscoped state", intent)
+	}
+	d.writes = nil
+	d.cli("ensure", 0)
+	if !strings.Contains(d.cli("status", 0), `"active":true`) {
+		t.Fatal("not active")
+	}
+	d.noWrites()
+	d.interfaceCode = 0
+	d.cli("off", 0)
+	for _, script := range d.tested {
+		if !strings.Contains(script, "-D FORWARD -i br5 -m connmark --mark 0x1a2b -j BLANC_GUARD\n") {
+			t.Fatal(script)
+		}
+	}
+}
+
+func TestGuardRejectsTransferredOrAmbiguousState(t *testing.T) {
+	for _, scenario := range []string{"policy", "table4", "table6", "name", "bridge", "new host", "overlap", "missing Home", "invalid RCI", "foreign jump", "foreign output"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			intent := d.marker("guard.enabled")
+			d.writes = nil
+			switch scenario {
+			case "policy":
+				d.policies = strings.Replace(d.policies, "Policy7", "Policy8", 1)
+			case "table4":
+				d.policies = strings.Replace(d.policies, "4103", "4900", 1)
+			case "table6":
+				d.policies = strings.Replace(d.policies, "7103", "7900", 1)
+			case "name":
+				d.script("name_policy=Office\n")
+				d.policies = strings.Replace(d.policies, "Xkeen", "Office", 1)
+			case "bridge":
+				if err := os.MkdirAll(filepath.Join(d.d.sysNet, "lan.1", "bridge"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				d.addresses = strings.ReplaceAll(d.addresses, "br5", "lan.1")
+			case "new host":
+				d.interfaces = strings.ReplaceAll(d.interfaces, "10.13.6.9", "10.13.6.2")
+				d.addresses = strings.ReplaceAll(d.addresses, "10.13.6.9", "10.13.6.2")
+			case "overlap":
+				d.addresses += "31: br4 inet 10.13.6.8/30 brd 10.13.6.11 scope global br4\n"
+			case "missing Home":
+				d.interfaces = strings.Replace(d.interfaces, "Home", "Away", 1)
+			case "invalid RCI":
+				d.policyCode = 403
+			case "foreign jump":
+				d.filter[1] = strings.Replace(d.filter[1], "-i br5", "-i br3", 1)
+			case "foreign output":
+				d.filter[1] = strings.Replace(d.filter[1], "-o br5", "-o br3", 1)
+			}
+			d.filter[0] = guardBase + guardEstablished
+			d.cli("ensure", 1)
+			if scenario != "new host" {
+				d.cli("on", 1)
+			}
+			d.cli("status", 1)
+			d.noWrites()
+			if d.marker("guard.enabled") != intent {
+				t.Fatal("retargeted state")
+			}
+		})
+	}
+}
+
+func TestGuardBootFallbackBoundToSavedHome(t *testing.T) {
+	for _, scenario := range []string{"lost interfaces", "lost policies", "moved host", "invalid script", "foreign live mark"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			intent := d.marker("guard.enabled")
+			d.writes = nil
+			d.filter[0] = guardBase + guardEstablished
+			d.interfaceCode = 503
+			switch scenario {
+			case "lost policies":
+				d.interfaceCode, d.policyCode = 200, 503
+			case "moved host":
+				d.addresses = strings.ReplaceAll(d.addresses, "10.13.6.9", "10.13.6.1")
+			case "invalid script":
+				d.script("name_policy=Another\n")
+			case "foreign live mark":
+				d.filter[1] = strings.Replace(d.filter[1], "0x1a2b", "0xabcd", 1)
+			}
+			d.cli("ensure", 1)
+			if scenario == "lost interfaces" || scenario == "lost policies" {
+				if !strings.Contains(d.filter[0], "-i br5 -m connmark --mark 0x1a2b") || slices.Contains(d.writes, "/opt/sbin/ip6tables-restore --noflush") {
+					t.Fatal("unsafe recovery", d.filter, d.writes)
+				}
+			} else {
+				d.noWrites()
+			}
+			if d.marker("guard.enabled") != intent {
+				t.Fatal("saved offline guess")
+			}
+		})
+	}
+}
+
+func TestGuardInvalidMarkerNeverRebinds(t *testing.T) {
+	for _, raw := range []string{"corrupted\n", "a1\nextra", "aa", "fffAAAA\n", "ff \n", "0\n", "{}\n", "a; reboot\n"} {
+		d := testGuardDevice(t)
+		writeConfigFile(t, d.g.path(), raw)
+		d.cli("ensure", 1)
+		d.cli("on", 1)
+		d.noWrites()
+		if d.marker("guard.enabled") != raw {
+			t.Fatal("claimed an invalid marker")
+		}
+	}
+}
+
+func TestGuardPreservesLegacyIdentity(t *testing.T) {
+	d := testGuardDevice(t)
+	writeConfigFile(t, d.g.path(), "1a2b\n")
+	d.cli("ensure", 1)
+	d.cli("on", 1)
+	d.noWrites()
+	if d.marker("guard.enabled") != "1a2b\n" {
+		t.Fatal("transferred a legacy marker to another bridge")
+	}
+}
+
+func TestGuardFailsClosedOnTPROXYMarkConflict(t *testing.T) {
+	for _, m := range []string{"00001A2B", "1a2c"} {
+		d := testGuardDevice(t)
+		d.policies = strings.Replace(d.policies, m, "00000111", 1)
+		d.cli("on", 1)
+		d.noWrites()
+	}
+}
+
+func TestBootDynamicPermissionLifecycle(t *testing.T) {
+	for _, wan := range []string{"GigabitEthernet0/Vlan2", "Ethernet1.35"} {
+		t.Run(wan, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.interfaces = strings.ReplaceAll(d.interfaces, d.wan, wan)
+			d.running = strings.Replace(d.running, d.wan, wan, 1)
+			d.startup, d.wan = d.running, wan
+			before := d.running
+			d.cli("on", 0)
+			d.cli("boot-on", 0)
+			if d.startup != strings.Replace(before, "    permit global "+wan, "    no permit global "+wan, 1) || d.startup != d.running {
+				t.Fatal("permission edit out of scope")
+			}
+			for i, mangle := range d.mangle {
+				if strings.Count(mangle, "-i br5 -m connmark --mark 0x1a2b") != 8 || strings.Count(mangle, "--ctstate NEW --ctdir ORIGINAL") != 4 || strings.Count(mangle, "-j PPE") != 4 || strings.Contains(mangle, "-j CONNMARK") {
+					t.Fatal("wrong direct/PPE rules", mangle)
+				}
+				if !strings.Contains(d.rule[i], "fwmark 0x111 iif br5 lookup 43111") || !strings.Contains(d.route[i], "local default dev lo proto 199") {
+					t.Fatal("wrong local fallback")
+				}
+			}
+			d.reads, d.commands, d.writes = nil, nil, nil
+			if !strings.Contains(d.cli("status", 0), `"bootActive":true`) {
+				t.Fatal("boot status")
+			}
+			if !slices.Equal(d.reads, []string{"interface", "ip", "policy", "ndmc"}) || !slices.Contains(d.commands, "/opt/sbin/ip -4 route show table 4103") || !slices.Contains(d.commands, "/opt/sbin/ip -6 route show table 7103") {
+				t.Fatal("wrong tables or repeated probes", d.reads, d.commands)
+			}
+			d.cli("ensure", 0)
+			d.cli("boot-on", 0)
+			d.noWrites()
+			d.cli("off", 1)
+			d.cli("boot-off", 0)
+			if d.running != before || d.startup != before || d.rule != [2]string{} || d.route != [2]string{} || strings.Contains(strings.Join(d.mangle[:], ""), "BLANC_DIRECT") {
+				t.Fatal("cleanup incomplete")
+			}
+			if _, err := os.Stat(d.g.bootPath()); !os.IsNotExist(err) {
+				t.Fatal("orphaned boot marker")
+			}
+			if !strings.Contains(d.cli("status", 0), `"active":true`) {
+				t.Fatal("lost base guard")
+			}
+		})
+	}
+}
+
+func TestBootNeverAdoptsDifferentTarget(t *testing.T) {
+	for _, scenario := range []string{"provider", "startup", "running", "policy", "table", "malformed boot", "malformed guard", "invalid RCI", "WAN unavailable"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			d.cli("boot-on", 0)
+			switch scenario {
+			case "provider":
+				d.running = strings.Replace(d.running, d.wan, "Ethernet1.10", 1)
+				d.startup = d.running
+				d.interfaces = strings.ReplaceAll(d.interfaces, d.wan, "Ethernet1.10")
+			case "startup":
+				d.startup = strings.Replace(d.startup, d.wan, "PPPoE2", 1)
+			case "running":
+				d.running = strings.Replace(d.running, d.wan, "PPPoE2", 1)
+			case "policy":
+				d.policies = strings.Replace(d.policies, "Policy7", "Policy2", 1)
+			case "table":
+				d.policies = strings.Replace(d.policies, "7103", "7102", 1)
+			case "malformed boot":
+				writeConfigFile(t, d.g.bootPath(), "Policy7 GigabitEthernet0/Vlan2\n")
+			case "malformed guard":
+				writeConfigFile(t, d.g.path(), "bad data\n")
+			case "invalid RCI":
+				d.interfaceCode = 403
+			case "WAN unavailable":
+				d.fail = "ndmc"
+			}
+			before := d.marker("boot.enabled")
+			d.writes = nil
+			d.cli("status", 1)
+			d.cli("ensure", 1)
+			d.cli("boot-on", 1)
+			d.cli("boot-off", 1)
+			d.cli("off", 1)
+			d.noWrites()
+			if d.marker("boot.enabled") != before {
+				t.Fatal("lost boot proof")
+			}
+		})
+	}
+}
+
+func TestBootRejectsUnsupportedSettingsBeforeMutation(t *testing.T) {
+	for _, scenario := range []string{"mark", "table", "computed", "duplicate", "missing script", "lost WAN", "startup WAN", "dirty", "already locked", "v6 route", "v6 priority", "v6 foreign bridge", "v6 foreign rule", "v6 wrong policy mark"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			switch scenario {
+			case "mark":
+				d.script("name_policy=xkeen\ntable_id=111\ntable_mark=0x112\n")
+			case "table":
+				d.script("name_policy=xkeen\ntable_id=112\ntable_mark=0x111\n")
+			case "computed":
+				d.script("name_policy=xkeen\ntable_id=111\ntable_mark=$(echo 0x111)\n")
+			case "duplicate":
+				d.script("name_policy=xkeen\ntable_id=111\ntable_mark=0x111\ntable_mark=0x111\n")
+			case "missing script":
+				if err := os.Remove(d.d.xkeen); err != nil {
+					t.Fatal(err)
+				}
+			case "lost WAN":
+				d.fail = "ndmc"
+			case "startup WAN":
+				d.startup = strings.Replace(d.startup, d.wan, "PPPoE2", 1)
+			case "dirty":
+				d.running = strings.Replace(d.running, "secret-system", "custom", 1)
+			case "already locked":
+				d.running, d.startup = fixtureRunning, fixtureRunning
+			case "v6 route":
+				d.route[1] = "default dev ppp0"
+			case "v6 priority":
+				d.rule[1] = "110: from all lookup 9999"
+			case "v6 foreign bridge":
+				d.rule[1] = "110: from all fwmark 0x111 iif br3 lookup 43111"
+			case "v6 foreign rule":
+				d.mangle[1] += "-A PREROUTING -j ACCEPT -m comment --comment BLANC_DIRECT\n"
+			case "v6 wrong policy mark":
+				d.mark = "abcd"
+			}
+			d.writes = nil
+			d.cli("boot-on", 1)
+			d.noWrites()
+			if _, err := os.Stat(d.g.bootPath()); !os.IsNotExist(err) {
+				t.Fatal("claimed an unsupported binding")
+			}
+		})
+	}
+}
+
+func TestGuardSnapshotConfirmation(t *testing.T) {
+	for _, scenario := range []string{"new WAN", "late WAN", "snapshot home", "off changed policy", "boot WAN", "boot late WAN", "boot post-runtime", "boot external lock", "before save"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			boot := strings.HasPrefix(scenario, "boot ") || scenario == "before save"
+			if boot || scenario == "off changed policy" {
+				d.cli("on", 0)
+			}
+			d.writes, d.reads = nil, nil
+			st, p := d.g.Snapshot()
+			if st.Error != "" || p.WAN != "GigabitEthernet0/Vlan2" || p.Mark != "1a2b" || !slices.Equal(d.reads, []string{"interface", "ip", "policy", "ndmc"}) {
+				t.Fatal("inconsistent snapshot", st, p, d.reads)
+			}
+			move := func() {
+				d.interfaces = strings.ReplaceAll(d.interfaces, d.wan, "Ethernet8.22")
+				d.running = strings.Replace(d.running, d.wan, "Ethernet8.22", 1)
+				d.startup = strings.Replace(d.startup, d.wan, "Ethernet8.22", 1)
+				d.before = nil
+			}
+			switch scenario {
+			case "new WAN", "boot WAN":
+				move()
+			case "late WAN":
+				d.before = func(cmd string) {
+					if cmd == "/opt/sbin/ip6tables -w -t filter -S" {
+						move()
+					}
+				}
+			case "snapshot home":
+				d.interfaces = strings.Replace(d.interfaces, "Home", "Away", 1)
+			case "off changed policy":
+				d.policies = strings.Replace(d.policies, "Policy7", "Policy8", 1)
+			case "boot late WAN":
+				d.before = func(cmd string) {
+					if strings.Contains(cmd, "-restore --test") {
+						move()
+					}
+				}
+			case "boot post-runtime":
+				d.before = func(cmd string) {
+					if strings.Contains(cmd, "-6 rule add ") {
+						move()
+					}
+				}
+			case "boot external lock":
+				d.before = func(cmd string) {
+					if strings.Contains(cmd, "-6 rule add ") {
+						d.running, d.startup = fixtureRunning, fixtureRunning
+						d.before = nil
+					}
+				}
+			case "before save":
+				d.before = func(cmd string) {
+					if strings.Contains(d.running, "no permit global") && strings.Contains(cmd, "-6 route show table 7103") {
+						move()
+					}
+				}
+			}
+			var err error
+			if boot {
+				err = d.g.SetBootFor(true, p)
+			} else {
+				err = d.g.SetFor(scenario != "off changed policy", p)
+			}
+			if err == nil {
+				t.Fatal("accepted stale confirmation")
+			}
+			for _, cmd := range d.writes {
+				if strings.Contains(cmd, "copy running-config") || strings.Contains(cmd, "ip policy") && scenario != "before save" {
+					t.Fatal("persisted or redirected stale confirmation", cmd)
+				}
+			}
+			if scenario != "boot post-runtime" && scenario != "before save" && scenario != "boot external lock" {
+				d.noWrites()
+			}
+		})
+	}
+}
+
+func TestGuardOfflineRefusesPartialEvidence(t *testing.T) {
+	for _, scenario := range []string{"lost policy changed script", "lost home changed policy", "lost home invalid policy", "other boot marker", "conflicting filter"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			d.filter[0] = guardBase + guardEstablished
+			d.interfaceCode = 503
+			d.writes = nil
+			switch scenario {
+			case "lost policy changed script":
+				d.interfaceCode, d.policyCode = 200, 503
+				d.script("name_policy=Office\n")
+			case "lost home changed policy":
+				d.policies = strings.Replace(d.policies, "Policy7", "Policy8", 1)
+			case "lost home invalid policy":
+				d.policyCode = 403
+			case "other boot marker":
+				writeConfigFile(t, d.g.bootPath(), "Policy0 PPPoE0\n")
+			case "conflicting filter":
+				d.filter[1] = strings.Replace(d.filter[1], "0x1a2b", "0x88b", 1)
+			}
+			d.cli("ensure", 1)
+			d.noWrites()
+		})
+	}
+}
+
+func TestGuardDoesNotClaimDifferentOrphan(t *testing.T) {
+	d := testGuardDevice(t)
+	d.cli("on", 0)
+	if err := os.Remove(d.g.path()); err != nil {
+		t.Fatal(err)
+	}
+	d.policies = strings.Replace(d.policies, "00001A2B", "bb55", 1)
+	d.writes = nil
+	d.cli("status", 1)
+	d.cli("on", 1)
+	d.noWrites()
+	if _, err := os.Stat(d.g.path()); !os.IsNotExist(err) {
+		t.Fatal("orphan claimed")
+	}
+}
+
+func TestGuardNewHomeAddressRequiresExplicitConfirmation(t *testing.T) {
+	d := testGuardDevice(t)
+	d.cli("on", 0)
+	d.cli("boot-on", 0)
+	d.interfaces = strings.ReplaceAll(d.interfaces, "10.13.6.9", "10.13.6.1")
+	d.addresses = strings.ReplaceAll(d.addresses, "10.13.6.9", "10.13.6.1")
+	d.writes = nil
+	d.cli("ensure", 1)
+	st, p := d.g.Snapshot()
+	if st.Active || p.Address != "10.13.6.1" {
+		t.Fatal("unexpected transfer", st, p)
+	}
+	d.noWrites()
+	if err := d.g.SetFor(true, p); err != nil {
+		t.Fatal(err)
+	}
+	d.cli("status", 0)
+	d.noWrites()
+	if !strings.Contains(d.marker("guard.enabled"), "10.13.6.1") {
+		t.Fatal("old fallback address")
+	}
+}
+
+func TestBootRotatesOnlyAfterVerifiedDirectCleanup(t *testing.T) {
+	for _, action := range []string{"ensure", "boot-off"} {
+		t.Run(action, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			d.cli("boot-on", 0)
+			d.policies = strings.Replace(d.policies, "00001A2B", "acbe", 1)
+			d.mark = "acbe"
+			d.before = func(cmd string) {
+				if cmd == "/opt/sbin/ip6tables -w -t mangle -S" && strings.Contains(d.filter[1], "0xacbe") {
+					d.before = nil
+					d.failWrite = "/opt/sbin/ip6tables-restore --noflush"
+				}
+			}
+			d.cli(action, 1)
+			if d.failWrite == "" {
+				t.Fatal("cleanup did not run")
+			}
+			d.cli("status", 1)
+			d.failWrite = ""
+			d.cli(action, 0)
+			d.cli("status", 0)
+			for i := range d.filter {
+				if !strings.Contains(d.filter[i], "0xacbe") || strings.Contains(d.mangle[i], "0x1a2b") {
+					t.Fatal("incomplete migration", d.mangle[i])
+				}
+			}
+		})
+	}
+}
+
+func TestBootRefusesUnexpectedRouting(t *testing.T) {
+	for _, scenario := range []string{"TPROXY hijack", "other policy lookup", "missing blackhole"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			d.cli("boot-on", 0)
+			d.mangle[0] = "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
+			switch scenario {
+			case "TPROXY hijack":
+				d.rule[0] += "165: from all fwmark 0x111 lookup 55555\n"
+			case "other policy lookup":
+				d.rule[1] += "166: from all fwmark 0x1a2b lookup 22222\n"
+			case "missing blackhole":
+				d.mark = "af"
+			}
+			d.writes = nil
+			d.cli("ensure", 1)
+			d.noWrites()
+		})
+	}
+}
+
+func TestBootRetriesAfterSaveFailure(t *testing.T) {
+	for _, failure := range []string{"boot-on", "boot-off"} {
+		t.Run(failure, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			if failure == "boot-off" {
+				d.cli("boot-on", 0)
+			}
+			before := d.running
+			d.failWrite = "/bin/ndmc -c copy running-config startup-config"
+			d.cli(failure, 1)
+			if d.running != before || d.startup != before {
+				t.Fatal("permission not rolled back")
+			}
+			d.writes = nil
+			d.cli("ensure", 1)
+			d.cli("status", 1)
+			d.noWrites()
+			d.failWrite = ""
+			d.cli(failure, 0)
+			d.cli("status", 0)
+		})
+	}
+}
+
+func TestBootExternalPermissionChangeNeedsAttention(t *testing.T) {
+	for _, scenario := range []string{"boot-off", "boot-on", "running only", "startup only"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			permit := d.running
+			d.cli("boot-on", 0)
+			if scenario != "running only" {
+				d.startup = permit
+			}
+			if scenario != "startup only" {
+				d.running = permit
+			}
+			d.writes = nil
+			d.cli("status", 1)
+			d.cli("ensure", 1)
+			d.noWrites()
+			if scenario == "running only" || scenario == "startup only" {
+				d.cli("boot-on", 1)
+				d.cli("boot-off", 1)
+				d.noWrites()
+				return
+			}
+			d.cli(scenario, 0)
+			d.cli("status", 0)
+			if scenario == "boot-off" {
+				if d.startup != permit || d.running != permit {
+					t.Fatal("permission edited on cleanup")
+				}
+				for _, cmd := range d.writes {
+					if strings.HasPrefix(cmd, "/bin/ndmc") {
+						t.Fatal("unexpected flash write", cmd)
+					}
+				}
+				if _, err := os.Stat(d.g.bootPath()); !os.IsNotExist(err) {
+					t.Fatal("lost emergency cleanup")
+				}
+			} else if d.startup != fixtureRunning || d.running != fixtureRunning {
+				t.Fatal("not restored by explicit boot-on")
+			}
+		})
+	}
+}
+
+func TestBootLegacyUltraPair(t *testing.T) {
+	for _, name := range []string{"Xkeen", "XKEEN", "xkeen"} {
+		t.Run(name, func(t *testing.T) {
+			d := testGuardDevice(t)
+			mapping := strings.NewReplacer("Policy7", "Policy0", "Xkeen", name, "4103", "4096", "7103", "4096", "br5", "br0", d.wan, "PPPoE0")
+			d.policy, d.bridge, d.wan, d.table = "Policy0", "br0", "PPPoE0", [2]string{"4096", "4096"}
+			d.interfaces, d.policies, d.addresses = mapping.Replace(d.interfaces), mapping.Replace(d.policies), mapping.Replace(d.addresses)
+			d.running = mapping.Replace(d.running)
+			d.startup = d.running
+			d.mangle[1] = "-A PREROUTING -j _NDM_HOTSPOT_PRERT\n"
+			d.script("#!/bin/sh\nname_policy=\"xkeen\"\n_uname_r=\"$(uname -r)\"\ntable_id=\"111\"\ntable_mark=\"0x111\"\ninject_var table_mark \"$table_mark\"\ninject_var table_id \"$table_id\"\necho \"$(( table_mark ))\"\n")
+			if err := os.MkdirAll(filepath.Join(d.d.sysNet, "br0", "bridge"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			d.cli("on", 0)
+			d.cli("boot-on", 0)
+			writeConfigFile(t, d.g.path(), "1a2b\n")
+			writeConfigFile(t, d.g.bootPath(), "Policy0 PPPoE0\n")
+			d.writes = nil
+			if !strings.Contains(d.cli("status", 0), `"bootActive":true`) {
+				t.Fatal("not active")
+			}
+			st, p := d.g.Snapshot()
+			if !st.Active || !st.BootActive || p.PolicyName != name {
+				t.Fatal("legacy pair", st, p)
+			}
+			if d.marker("guard.enabled") != "1a2b\n" || d.marker("boot.enabled") != "Policy0 PPPoE0\n" {
+				t.Fatal("status changed legacy state")
+			}
+			d.cli("ensure", 0)
+			d.noWrites()
+			d.cli("boot-off", 0)
+			d.cli("off", 0)
+			d.cli("status", 0)
+		})
+	}
+}
+
+func TestGuardRemovalStatusWithoutState(t *testing.T) {
+	d := testGuardDevice(t)
+	d.interfaceCode = 0
+	d.cli("status", 0)
+	if len(d.reads) > 0 {
+		t.Fatal("clean status depended on RCI")
+	}
+	writeConfigFile(t, d.g.bootPath(), "Policy0 PPPoE0\n")
+	d.cli("status", 1)
+	d.cli("ensure", 1)
+	d.cli("off", 1)
+	d.noWrites()
+}
+
+func TestGuardCommandOutputBound(t *testing.T) {
+	const key = "TEST_BLANC_OUTPUT_BOUND"
+	if os.Getenv(key) == "child" {
+		if _, err := os.Stdout.WriteString(strings.Repeat("a", 4<<20) + "x"); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(key, "child")
+	if output, err := newGuard().run("", binary, "-test.run=^TestGuardCommandOutputBound$"); err == nil || len(output) != 0 {
+		t.Fatalf("accepted or returned partial device output (%d bytes)", len(output))
+	}
+}
+
+func TestGuardPendingBootDoesNotBypassConflictingEvidence(t *testing.T) {
+	for _, scenario := range []string{"changed startup", "changed provider", "route conflict on rotation", "foreign mangle on rotation", "missing provider", "both RCI unavailable"} {
+		t.Run(scenario, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.cli("on", 0)
+			d.cli("boot-on", 0)
+			before := d.marker("guard.enabled")
+			d.writes = nil
+			d.filter[1] = guardBase + guardEstablished
+			switch scenario {
+			case "changed startup":
+				d.startup = strings.Replace(d.startup, d.wan, "PPPoE2", 1)
+			case "changed provider":
+				d.running = strings.Replace(d.running, d.wan, "PPPoE2", 1)
+			case "route conflict on rotation":
+				d.policies = strings.Replace(d.policies, "00001A2B", "95ef", 1)
+			case "foreign mangle on rotation":
+				d.policies = strings.Replace(d.policies, "00001A2B", "95ef", 1)
+				d.mark = "95ef"
+				d.mangle[1] = strings.Replace(d.mangle[1], "-i br5", "-i br1", 1)
+			case "missing provider":
+				d.fail = "ndmc"
+			case "both RCI unavailable":
+				d.interfaceCode, d.policyCode = 503, 503
+			}
+			d.cli("ensure", 1)
+			if scenario == "missing provider" || scenario == "both RCI unavailable" {
+				if !strings.Contains(d.filter[1], "-i br5 -m connmark --mark 0x1a2b") {
+					t.Fatal("lost known filter")
+				}
+				for _, cmd := range d.writes {
+					if !strings.HasPrefix(cmd, "/opt/sbin/ipset ") && cmd != "/opt/sbin/ip6tables-restore --noflush" {
+						t.Fatal("unexpected offline change", cmd)
+					}
+				}
+			} else {
+				d.noWrites()
+			}
+			if before != d.marker("guard.enabled") {
+				t.Fatal("changed saved identity")
+			}
+		})
+	}
+}
+
+func TestBootRefusesTableChangeBeforePermission(t *testing.T) {
+	d := testGuardDevice(t)
+	d.cli("on", 0)
+	d.writes = nil
+	d.before = func(cmd string) {
+		if d.rule[1] != "" && cmd == "/bin/ndmc -c more startup-config" {
+			d.script("name_policy=xkeen\ntable_id=112\ntable_mark=0x111\n")
+			d.before = nil
+		}
+	}
+	d.cli("boot-on", 1)
+	for _, cmd := range d.writes {
+		if strings.HasPrefix(cmd, "/bin/ndmc") {
+			t.Fatal("wrote to unsupported binding", cmd)
+		}
+	}
+}
+
+func TestGuardDoesNotRemoveAmbiguousOrphans(t *testing.T) {
+	d := testGuardDevice(t)
+	d.cli("on", 0)
+	if err := os.Remove(d.g.path()); err != nil {
+		t.Fatal(err)
+	}
+	d.filter[0] = strings.Replace(d.filter[0], "0x1a2b", "0xab00", 1)
+	d.writes = nil
+	d.cli("off", 1)
+	d.noWrites()
+}
+
+func TestGuardRestoresFilterDuringInterruptedBootChange(t *testing.T) {
+	d := testGuardDevice(t)
+	d.cli("on", 0)
+	d.failWrite = "/opt/sbin/ip6tables-restore --noflush"
+	before := d.running
+	d.cli("boot-on", 1)
+	d.failWrite = ""
+	d.filter[0] = guardBase + guardEstablished
+	d.writes = nil
+	d.cli("ensure", 1)
+	if !strings.Contains(d.filter[0], "-i br5 -m connmark --mark 0x1a2b") || d.running != before || d.startup != before {
+		t.Fatal("lost primary guard or changed permission")
+	}
+	for _, cmd := range d.writes {
+		if strings.HasPrefix(cmd, "/bin/ndmc") || strings.Contains(cmd, "ip6tables-restore") {
+			t.Fatal("unconfirmed boot repair", cmd)
+		}
+	}
+	d.cli("boot-on", 0)
+	d.cli("status", 0)
+}
+
+func TestGuardDoesNotReuseOldMarkAfterConfirmedRotation(t *testing.T) {
+	d := testGuardDevice(t)
+	d.cli("on", 0)
+	d.policies = strings.Replace(d.policies, "00001A2B", "aacc", 1)
+	d.failWrite = "/opt/sbin/ip6tables-restore --noflush"
+	d.cli("ensure", 1)
+	d.failWrite = ""
+	d.interfaceCode = 503
+	d.filter[0] = guardBase + guardEstablished
+	d.writes = nil
+	d.cli("ensure", 1)
+	d.noWrites()
+	d.policyCode = 503
+	d.filter[1] = guardBase + guardEstablished
+	d.cli("ensure", 1)
+	d.noWrites()
+}
+
+func TestBootUntrustedProxySettings(t *testing.T) {
+	for _, change := range []string{"unset table_id", "read table_mark", "table_\\\nmark=0x222", "if true; then table_id=222; fi", "table_mark=0x222"} {
+		t.Run(change, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.script("name_policy=xkeen\ntable_id=111\ntable_mark=0x111\n" + change + "\n")
+			d.cli("on", 0)
+			d.writes = nil
+			d.cli("boot-on", 1)
+			d.noWrites()
+		})
+	}
+}
+
+func TestBootRejectsMaskedOrDuplicateProxyRules(t *testing.T) {
+	for _, rule := range []string{"103: from all fwmark 0x111/0xffffffff lookup 41100", "95: from all fwmark 0x0111 lookup 41100", "98: from all fwmark 0x111 lookup 111"} {
+		d := testGuardDevice(t)
+		d.rule[1] = rule + "\n"
+		d.cli("on", 0)
+		d.writes = nil
+		d.cli("boot-on", 1)
+		d.noWrites()
+	}
+}

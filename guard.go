@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,35 +29,6 @@ func guardMark(value string) string {
 	return strconv.FormatUint(mark, 16)
 }
 
-func guardPolicy(data []byte) string {
-	var selected string
-	seen := make(map[string]bool)
-	for name, item := range configFields(data) {
-		number, ok := strings.CutPrefix(name, "policy")
-		if _, err := strconv.ParseUint(number, 10, 32); !ok || err != nil {
-			continue
-		}
-		policy := configFields(item.raw)
-		if policy == nil {
-			return ""
-		}
-		mark := guardMark(policy["mark"].text())
-		if mark != "" {
-			if seen[mark] {
-				return ""
-			}
-			seen[mark] = true
-		}
-		if strings.EqualFold(policy["description"].text(), "Xkeen") {
-			if selected != "" || mark == "" {
-				return ""
-			}
-			selected = mark
-		}
-	}
-	return selected
-}
-
 type guardFamily struct {
 	bin, suffix string
 	local       []string
@@ -69,8 +39,8 @@ var guardFamilies = []guardFamily{
 	{"/opt/sbin/ip6tables", "6", []string{"fc00::/7", "fe80::/10", "ff00::/8"}},
 }
 
-func (f guardFamily) rules() []string {
-	rules := []string{"-A BLANC_GUARD -o br0 -j RETURN"}
+func (f guardFamily) rules(bridge string) []string {
+	rules := []string{"-A BLANC_GUARD -o " + bridge + " -j RETURN"}
 	for _, prefix := range f.local {
 		rules = append(rules, "-A BLANC_GUARD -d "+prefix+" -j RETURN")
 	}
@@ -84,11 +54,12 @@ func (f guardFamily) rules() []string {
 }
 
 const (
-	guardMatch  = " -i br0 -m connmark --mark 0x"
+	guardMatch  = " -m connmark --mark 0x"
 	guardTarget = " -j BLANC_GUARD"
 )
 
 type guardView struct {
+	bridge       string
 	chain, first bool
 	marks, rules []string
 }
@@ -96,15 +67,22 @@ type guardView struct {
 func (v guardView) empty() bool { return !v.chain }
 
 func (v guardView) active(f guardFamily, mark string) bool {
-	return v.first && len(v.marks) == 1 && v.marks[0] == mark && slices.Equal(v.rules, f.rules())
+	return v.first && len(v.marks) == 1 && v.marks[0] == mark && slices.Equal(v.rules, f.rules(v.bridge))
 }
 
 var errGuardRules = errors.New("Не удалось подтвердить правила защиты IPv4 и IPv6.")
 
 // Parse only our chain and references to it. Never replay arbitrary -S output
 // (including Keenetic's interface annotations) in an iptables-restore script.
-func (f guardFamily) parse(table string) (guardView, error) {
-	var v guardView
+func (f guardFamily) parse(table, bridge string) (guardView, error) {
+	v := guardView{bridge: bridge}
+	match := func(name string) bool {
+		if !bridgeID.MatchString(name) || v.bridge != "" && name != v.bridge {
+			return false
+		}
+		v.bridge = name
+		return true
+	}
 	var policy, forward bool
 	for raw := range strings.SplitSeq(table, "\n") {
 		line := strings.TrimSpace(raw)
@@ -114,11 +92,14 @@ func (f guardFamily) parse(table string) (guardView, error) {
 		case line == "-N BLANC_GUARD":
 			v.chain = true
 		case strings.HasPrefix(line, "-A BLANC_GUARD "):
+			if name, ok := strings.CutPrefix(line, "-A BLANC_GUARD -o "); ok && !match(strings.TrimSuffix(name, " -j RETURN")) {
+				return guardView{}, errGuardRules
+			}
 			v.rules = append(v.rules, line)
 		case strings.Contains(line+" ", guardTarget+" ") || strings.Contains(line+" ", " -g BLANC_GUARD "):
-			value := strings.TrimSuffix(strings.TrimPrefix(line, "-A FORWARD"+guardMatch), guardTarget)
-			mark := guardMark(value)
-			if mark == "" || line != "-A FORWARD"+guardMatch+mark+guardTarget {
+			name, value, ok := strings.Cut(strings.TrimPrefix(line, "-A FORWARD -i "), guardMatch)
+			mark := guardMark(strings.TrimSuffix(value, guardTarget))
+			if !ok || !match(name) || !validGuardMark(mark) || line != "-A FORWARD -i "+name+guardMatch+mark+guardTarget {
 				return guardView{}, errGuardRules
 			}
 			v.marks = append(v.marks, mark)
@@ -136,7 +117,7 @@ func (f guardFamily) parse(table string) (guardView, error) {
 	// A firewall rebuild can remove the hook. Refuse an unrelated chain
 	// with the same name if there is no matching reference to identify it.
 	if v.chain && len(v.marks) == 0 {
-		own := f.rules()
+		own := f.rules(v.bridge)
 		for _, rule := range v.rules {
 			if !slices.Contains(own, rule) {
 				return guardView{}, errGuardRules
@@ -152,15 +133,15 @@ func (v guardView) restore(f guardFamily, mark string) string {
 	lines := []string{"*filter"}
 	if mark != "" {
 		lines = append(lines, ":BLANC_GUARD - [0:0]")
-		lines = append(lines, f.rules()...)
+		lines = append(lines, f.rules(v.bridge)...)
 	}
 	for _, old := range v.marks {
-		lines = append(lines, "-D FORWARD"+guardMatch+old+guardTarget)
+		lines = append(lines, "-D FORWARD -i "+v.bridge+guardMatch+old+guardTarget)
 	}
 	if mark == "" {
 		lines = append(lines, "-F BLANC_GUARD", "-X BLANC_GUARD")
 	} else {
-		lines = append(lines, "-I FORWARD 1"+guardMatch+mark+guardTarget)
+		lines = append(lines, "-I FORWARD 1 -i "+v.bridge+guardMatch+mark+guardTarget)
 	}
 	return strings.Join(lines, "\n") + "\nCOMMIT\n"
 }
@@ -175,9 +156,9 @@ type GuardStatus struct {
 }
 
 type Guard struct {
-	dir       string
-	run       func(stdin, name string, args ...string) (string, error)
-	transport http.RoundTripper
+	dir, sysNet, xkeen string
+	run                func(stdin, name string, args ...string) (string, error)
+	transport          http.RoundTripper
 }
 
 func guardExec(ctx context.Context, name string, args ...string) *exec.Cmd {
@@ -190,17 +171,43 @@ func guardExec(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// Bound output while reading it. A truncated policy, configuration or
+// firewall snapshot must never be interpreted as a complete one.
+type guardOutput struct {
+	text  strings.Builder
+	limit int
+}
+
+func (out *guardOutput) Write(data []byte) (int, error) {
+	if len(data) > out.limit-out.text.Len() {
+		return 0, io.ErrShortBuffer
+	}
+	return out.text.Write(data)
+}
+
 func newGuard() *Guard {
 	return &Guard{
 		dir:       "/opt/etc/blanc-xkeen",
+		sysNet:    "/sys/class/net",
+		xkeen:     "/opt/etc/init.d/S05xkeen",
 		transport: &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 16 << 10},
 		run: func(stdin, name string, args ...string) (string, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			cmd := guardExec(ctx, name, args...)
 			cmd.Stdin = strings.NewReader(stdin)
-			out, err := cmd.Output()
-			return string(out), err
+			out := guardOutput{limit: 4 << 20}
+			switch {
+			case name == "/bin/ndmc":
+				out.limit = 1 << 20
+			case name == "/opt/sbin/ip" && slices.Equal(args, []string{"-o", "-4", "addr", "show"}):
+				out.limit = 256 << 10
+			}
+			cmd.Stdout = &out
+			if err := cmd.Run(); err != nil {
+				return "", err
+			}
+			return out.text.String(), nil
 		},
 	}
 }
@@ -210,7 +217,7 @@ var (
 	errGuardDamaged  = errors.New("Повреждено состояние защиты. Повторно включите или отключите её.")
 	errGuardBusy     = errors.New("Защита занята. Повторите проверку.")
 	errGuardRCI      = errors.New("Роутер не подтвердил текущую политику Xkeen. Повторите проверку.")
-	errGuardPolicy   = errors.New("Нужна одна политика Xkeen с уникальной меткой.")
+	errGuardPolicy   = errPolicyBinding
 	errGuardSets     = errors.New("Не удалось подготовить IP-исключения XKeen.")
 	errGuardOrphan   = errors.New("Обнаружены правила без сохранённого состояния. Повторно отключите или включите защиту.")
 	errGuardConflict = errors.New("Не удалось подтвердить принадлежность цепочки BLANC_GUARD.")
@@ -237,83 +244,31 @@ func (g *Guard) locked(fn func() error) error {
 	}
 }
 
-func (g *Guard) path() string { return filepath.Join(g.dir, "guard.enabled") }
-
-func (g *Guard) saved() (bool, string, error) {
-	info, err := os.Lstat(g.path())
-	if os.IsNotExist(err) {
-		return false, "", nil
-	}
-	if err != nil || !info.Mode().IsRegular() {
-		return true, "", errGuardState
-	}
-	if info.Mode().Perm() != 0600 || info.Size() > 9 {
-		return true, "", errGuardDamaged
-	}
-	data, err := os.ReadFile(g.path())
-	if err != nil {
-		return true, "", errGuardState
-	}
-	mark := guardMark(strings.TrimSuffix(string(data), "\n"))
-	if mark == "" || string(data) != mark+"\n" {
-		return true, "", errGuardDamaged
-	}
-	return true, mark, nil
-}
-
-func (g *Guard) policy() (string, error) {
-	client := http.Client{Transport: g.transport, Timeout: 1500 * time.Millisecond,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Get("http://127.0.0.1:79/rci/show/ip/policy")
-	if err != nil {
-		return "", errGuardRCI
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 500 {
-		return "", errGuardRCI
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", errGuardPolicy
-	}
-	const maxPolicy = 64 << 10
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPolicy+1))
-	if err != nil {
-		return "", errGuardRCI
-	}
-	if len(data) > maxPolicy {
-		return "", errGuardPolicy
-	}
-	mark := guardPolicy(data)
-	if mark == "" {
-		return "", errGuardPolicy
-	}
-	return mark, nil
-}
-
 // A nil view is unreadable or unsafe to change. Keep the other family
 // available for repair even when one of the firewall tools is down.
 type guardTables [2]*guardView
 
-func (v guardView) owned(f guardFamily, saved string) bool {
-	if v.empty() || slices.Equal(v.rules, f.rules()) {
+func (v guardView) owned(f guardFamily, saved guardBinding) bool {
+	if v.empty() {
 		return true
 	}
-	// A jump with a plausible mark is not proof of ownership. For damaged
-	// chains require the prior marker and reject unrelated references.
-	if saved == "" {
-		return false
+	exact := slices.Equal(v.rules, f.rules(v.bridge))
+	if saved.Mark == "" {
+		return exact
 	}
 	for _, mark := range v.marks {
-		if mark != saved {
+		// The pending mark identifies only an intact, partially rotated family.
+		if mark != saved.Mark && !(exact && saved.allows(mark)) {
 			return false
 		}
 	}
 	return true
 }
 
-func (g *Guard) tables(saved string) (guardTables, error) {
+func (g *Guard) tables(saved guardBinding) (guardTables, error) {
 	var tables guardTables
 	var failure error
+	var orphanMark string
 	for i, f := range guardFamilies {
 		text, err := g.run("", f.bin, "-w", "-t", "filter", "-S")
 		if err != nil {
@@ -322,10 +277,21 @@ func (g *Guard) tables(saved string) (guardTables, error) {
 			}
 			continue
 		}
-		view, err := f.parse(text)
+		view, err := f.parse(text, saved.Bridge)
 		if err != nil || !view.owned(f, saved) {
 			failure = errGuardConflict
 			continue
+		}
+		if i == 1 && tables[0] != nil && !tables[0].empty() && !view.empty() && tables[0].bridge != view.bridge {
+			return guardTables{}, errGuardConflict
+		}
+		if saved.Mark == "" {
+			for _, mark := range view.marks {
+				if orphanMark != "" && orphanMark != mark {
+					return guardTables{}, errGuardConflict
+				}
+				orphanMark = mark
+			}
 		}
 		tables[i] = &view
 	}
@@ -348,11 +314,28 @@ func (t guardTables) matches(mark string) bool {
 	return true
 }
 
-func (g *Guard) Status() (st GuardStatus) {
+func (g *Guard) Status() GuardStatus {
+	st, _ := g.status(false)
+	return st
+}
+
+// Snapshot is for the authenticated dashboard. Its current profile must be
+// passed back to SetFor or SetBootFor on the server after revision validation.
+func (g *Guard) Snapshot() (GuardStatus, routerProfile) { return g.status(true) }
+
+func (g *Guard) status(profile bool) (st GuardStatus, p routerProfile) {
 	err := g.locked(func() error {
 		enabled, saved, err := g.saved()
-		st.Enabled = enabled
-		defer g.bootStatus(&st, saved)
+		boot, owner, bootErr := g.savedBoot()
+		st.Enabled, st.BootEnabled = enabled, boot
+		var lines []string
+		var lookup error
+		if profile || enabled || boot {
+			p, lines, lookup = g.discovery().profile(context.Background(), profile || boot)
+		}
+		if boot {
+			defer func() { g.bootStatus(&st, owner, bootErr, p, lines) }()
+		}
 		if err != nil {
 			return err
 		}
@@ -360,27 +343,32 @@ func (g *Guard) Status() (st GuardStatus) {
 		if err != nil {
 			return err
 		}
-		if !enabled && tables.matches("") {
-			return nil
-		}
-		mark, err := g.policy()
 		if !enabled {
-			st.Active = err == nil && tables.matches(mark)
+			if tables.matches("") {
+				return nil
+			}
+			if !profile && !boot {
+				p, _, _ = g.discovery().profile(context.Background(), false)
+			}
+			st.Active = p.Mark != "" && tables.matches(p.Mark) && tables[0].bridge == p.Bridge
 			return errGuardOrphan
 		}
-		if err != nil {
-			return err
+		if p.Mark == "" {
+			return lookup
 		}
-		st.Active = tables.matches(mark)
-		if saved != mark || !st.Active {
+		if !saved.matches(p, false) {
+			return errGuardBinding
+		}
+		if saved.Mark != p.Mark || saved.Pending != "" || !tables.matches(p.Mark) {
 			return errGuardRules
 		}
+		st.Active = true
 		return nil
 	})
 	if err != nil {
 		st.Error = err.Error()
 	}
-	return st
+	return st, p
 }
 
 func (g *Guard) prepareSets(f guardFamily) error {
@@ -396,41 +384,57 @@ func (g *Guard) prepareSets(f guardFamily) error {
 	return nil
 }
 
-func (g *Guard) reconcile(saved, mark string) error {
-	current, err := g.tables(saved)
-	if mark == saved {
-		// Repair any available family under the existing proof of ownership.
-		return g.update(current, mark)
-	}
-	// Creating or rotating the marker requires both snapshots. Otherwise
-	// an unseen foreign chain could become a repair candidate on retry.
-	if err != nil {
-		return err
-	}
-	if saved != "" {
-		// During rotation the old marker still identifies damaged rules.
-		// Already updated families can be identified by their exact rules.
-		if err := g.update(current, mark); err != nil {
-			return err
-		}
-	}
-	if atomicWrite(g.path(), []byte(mark+"\n"), 0600) != nil {
-		return errGuardState
-	}
-	if saved == "" {
-		// Persist first-time intent before the first commit, so an interrupted
-		// installation can be completed by the next hook.
-		return g.update(current, mark)
-	}
-	return nil
+func (g *Guard) unchanged(p routerProfile) bool {
+	live, _, _ := g.discovery().profile(context.Background(), p.WAN != "" || p.WANError != "")
+	return live == p
 }
 
-func (g *Guard) update(current guardTables, mark string) error {
-	return g.repair(current, mark, [2]string{mark, mark})
+func (g *Guard) reconcile(saved guardBinding, p routerProfile) (guardBinding, error) {
+	if saved.Mark == "" {
+		saved.Bridge = p.Bridge
+	}
+	current, err := g.tables(saved)
+	// Do not repair across a conflicting identity. A temporary failure of
+	// one utility need not prevent repair of the other already-owned family.
+	if err != nil && (err == errGuardConflict || saved.Mark != p.Mark || saved.legacy()) {
+		return saved, err
+	}
+	if saved.Mark == "" {
+		for _, v := range current {
+			for _, mark := range v.marks {
+				if mark != p.Mark {
+					return saved, errGuardConflict
+				}
+			}
+		}
+	}
+	if (saved != p.guardBinding() || !current.matches(p.Mark)) && !g.unchanged(p) {
+		return saved, errGuardChanged
+	}
+	var intent guardBinding
+	switch {
+	case saved.Mark == "" || saved.legacy():
+		intent = p.guardBinding()
+	case saved.Mark != p.Mark:
+		intent = saved
+		intent.Pending = p.Mark
+	default:
+		intent = saved
+	}
+	if intent != saved {
+		if err := g.save(intent); err != nil {
+			return saved, err
+		}
+	}
+	return intent, g.update(current, intent, p.Mark)
+}
+
+func (g *Guard) update(current guardTables, saved guardBinding, mark string) error {
+	return g.repair(current, saved, [2]string{mark, mark})
 }
 
 // An empty target skips that family during rollback. Never remove rules here.
-func (g *Guard) repair(current guardTables, saved string, targets [2]string) error {
+func (g *Guard) repair(current guardTables, saved guardBinding, targets [2]string) error {
 	var scripts [2]string
 	var failure error
 	for i, f := range guardFamilies {
@@ -479,12 +483,43 @@ func (g *Guard) repair(current guardTables, saved string, targets [2]string) err
 	return nil
 }
 
-func (g *Guard) restoreWithoutRCI(saved string) error {
-	current, _ := g.tables(saved)
-	// A partial rotation leaves the old marker on disk. Never undo a
-	// working family on that evidence. A single verified live mark can
-	// protect a missing family until RCI comes back, without persisting it.
-	var live string
+// During early boot only the filter can be restored offline. Never infer a
+// target from another interface, a bare legacy mark or a foreign live jump.
+func (g *Guard) restoreWithoutRCI(saved guardBinding, partial routerProfile) error {
+	d := g.discovery()
+	if !saved.valid() {
+		return errGuardRCI
+	}
+	name, err := xkeenPolicyName(d.xkeen)
+	if err != nil || !strings.EqualFold(name, saved.PolicyName) {
+		return errGuardBinding
+	}
+	var confirmed string
+	if partial.Address == "" {
+		// A failed interface query does not imply that policy data is
+		// unavailable. Contradictory evidence must stop offline recovery.
+		policy := routerProfile{Bridge: saved.Bridge}
+		if e := d.policy(context.Background(), &policy); e == nil {
+			confirmed = policy.Mark
+			if !saved.samePolicy(policy.identity()) || !saved.allows(policy.Mark) {
+				return errGuardBinding
+			}
+		} else if !errors.Is(e, errRCIUnavailable) {
+			return e
+		}
+
+		bridge, err := d.linuxBridge(routerProfile{Address: saved.Address, Prefix: saved.Prefix})
+		if err != nil || bridge != saved.Bridge {
+			return errGuardBinding
+		}
+	} else if partial.Bridge != saved.Bridge || partial.Address != saved.Address || partial.Prefix != saved.Prefix {
+		return errGuardBinding
+	}
+	current, err := g.tables(saved)
+	if err == errGuardConflict {
+		return err
+	}
+	live := confirmed
 	for i, f := range guardFamilies {
 		v := current[i]
 		if v == nil || len(v.marks) != 1 || !v.active(f, v.marks[0]) {
@@ -496,53 +531,108 @@ func (g *Guard) restoreWithoutRCI(saved string) error {
 		live = v.marks[0]
 	}
 	if live == "" {
-		live = saved
-	}
-	return g.update(current, live)
-}
-
-func (g *Guard) enable(saved string) error {
-	mark, err := g.policy()
-	if err != nil {
-		// RCI may not be running yet during Entware boot. Block switching
-		// until it confirms the policy, even if the firewall was restored.
-		if err == errGuardRCI && saved != "" {
-			if installErr := g.restoreWithoutRCI(saved); installErr != nil {
-				return installErr
-			}
+		if saved.Pending != "" {
+			return errGuardRCI
 		}
+		live = saved.Mark
+	}
+	if err := g.update(current, saved, live); err != nil {
 		return err
 	}
-	return g.reconcile(saved, mark)
+	return errGuardRCI
 }
 
-func (g *Guard) Ensure() error {
-	return g.locked(func() error {
-		enabled, saved, err := g.saved()
-		if err != nil || !enabled {
-			return err
-		}
-		return g.ensureLayers(saved)
-	})
+func (g *Guard) Ensure() error          { return g.set(true, true, nil) }
+func (g *Guard) Set(enabled bool) error { return g.set(enabled, false, nil) }
+func (g *Guard) SetFor(enabled bool, expected routerProfile) error {
+	return g.set(enabled, false, &expected)
 }
 
-func (g *Guard) Set(enabled bool) error {
+func (g *Guard) set(enabled, ensure bool, expected *routerProfile) error {
 	return g.locked(func() error {
 		present, saved, err := g.saved()
-		if err != nil && err != errGuardDamaged {
+		if err != nil && (ensure || err != errGuardDamaged) {
 			return err
 		}
-		if enabled {
-			return g.ensureLayers(saved)
+		boot, owner, e := g.savedBoot()
+		if e != nil {
+			return e
 		}
-		if owned, e := g.bootOwned(); e != nil || owned {
+		if boot && !enabled {
 			return errBootFirst
 		}
-		return g.disable(present, saved)
+		if boot && (!present || err != nil) {
+			return errBootNeedsGuard
+		}
+		if boot && !saved.legacy() && !owner.samePolicy(saved.policyIdentity) {
+			return errBootBinding
+		}
+		if ensure && !present {
+			return nil
+		}
+		if !enabled && expected == nil {
+			return g.disable(present, saved, expected)
+		}
+		p, lines, lookup := g.discovery().profile(context.Background(), boot || expected != nil)
+		if expected != nil && p != *expected {
+			return errGuardChanged
+		}
+		if !enabled {
+			return g.disable(present, saved, expected)
+		}
+		if p.Mark == "" {
+			if ensure && errors.Is(lookup, errRCIUnavailable) {
+				return g.restoreWithoutRCI(saved, p)
+			}
+			return lookup
+		}
+		if err == errGuardDamaged {
+			// Explicit recovery of a regular file is safe only when both
+			// complete live families already match this exact proven target.
+			tables, e := g.tables(guardBinding{policyIdentity: policyIdentity{Bridge: p.Bridge}})
+			if e != nil || !tables.matches(p.Mark) {
+				return err
+			}
+			return g.save(p.guardBinding())
+		}
+		if present && !saved.matches(p, !ensure) {
+			return errGuardBinding
+		}
+		if boot {
+			if !owner.samePolicy(p.identity()) || p.WAN != "" && owner.WAN != p.WAN {
+				return errBootBinding
+			}
+			if lookup != nil && lines != nil {
+				perm, e := findPolicyPermission(lines, p.Policy, p.PolicyName)
+				if e != nil || perm.wan != owner.WAN {
+					return errBootBinding
+				}
+			}
+			if lookup == nil {
+				a, b, e := g.configs(p, lines)
+				if e != nil {
+					return e
+				}
+				if owner.Pending == "" && (!a.locked || !b.locked) {
+					return errBootSave
+				}
+			}
+			if lookup != nil || owner.Pending != "" {
+				// Preserve the filter on provider trouble. No mark rotation,
+				// native permission change or direct rules without full proof.
+				if ensure && saved.Mark == p.Mark && !saved.legacy() {
+					if _, e = g.reconcile(saved, p); e != nil {
+						return e
+					}
+				}
+				return errBootBinding
+			}
+		}
+		return g.ensureLayers(saved, p, boot)
 	})
 }
 
-func (g *Guard) disable(present bool, saved string) error {
+func (g *Guard) disable(present bool, saved guardBinding, expected *routerProfile) error {
 	before, err := g.tables(saved)
 	if err != nil {
 		return err
@@ -553,10 +643,16 @@ func (g *Guard) disable(present bool, saved string) error {
 		if before[i].empty() {
 			continue
 		}
+		if saved.Bridge == "" {
+			saved.Bridge = before[i].bridge
+		}
 		scripts[i] = before[i].restore(f, "")
 		if _, err := g.run(scripts[i], f.bin+"-restore", "--test", "--noflush"); err != nil {
 			return errGuardRules
 		}
+	}
+	if expected != nil && !g.unchanged(*expected) {
+		return errGuardChanged
 	}
 	var rollback [2]string
 	for i, f := range guardFamilies {
@@ -565,7 +661,7 @@ func (g *Guard) disable(present bool, saved string) error {
 		}
 		// A partial rotation can leave different marks. Record each before
 		// attempting its commit, since a timeout can hide a successful commit.
-		rollback[i] = saved
+		rollback[i] = saved.Mark
 		if len(before[i].marks) == 1 {
 			rollback[i] = before[i].marks[0]
 		}
@@ -575,7 +671,7 @@ func (g *Guard) disable(present bool, saved string) error {
 		}
 	}
 	if err == nil && scripts != [2]string{} {
-		if actual, verifyErr := g.tables(""); verifyErr != nil || !actual.matches("") {
+		if actual, verifyErr := g.tables(guardBinding{}); verifyErr != nil || !actual.matches("") {
 			err = errGuardRules
 		}
 	}

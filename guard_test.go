@@ -15,17 +15,24 @@ import (
 	"testing"
 )
 
-const guardRCI = `{"Policy0":{"description":"Xkeen","mark":"ffffaaa"},"Policy1":{"description":"Work","mark":"ffffaab"}}`
+const guardRCI = `{"Policy0":{"description":"Xkeen","mark":"ffffaaa","table4":4096,"table6":4096},"Policy1":{"description":"Work","mark":"ffffaab","table4":4097,"table6":4097}}`
 
 func TestGuardPolicy(t *testing.T) {
+	guardPolicy := func(data []byte) string {
+		var p routerProfile
+		if err := p.readPolicy(data, "Xkeen"); err != nil {
+			return ""
+		}
+		return p.Mark
+	}
 	for _, tc := range []struct{ raw, want string }{
 		{guardRCI, "ffffaaa"},
-		{`{"Policy4":{"description":"xKEEN","mark":"00000ABC"}}`, "abc"},
-		{`{"Policy2":{"description":"Xkeen","mark":"1234"}}`, "1234"},
-		{`{"Policy0":{"description":"Xkeen","mark":"ffffffff"}}`, "ffffffff"},
-		{`{"Policy0":{"description":"Xkeen +","mark":"f"}}`, ""},
-		{`{"Policy0":{"description":"Xkeen","mark":"f","mark":"b"}}`, ""},
-		{`{"Policy0":{"description":"Xkeen","mark":"f"},"Policy0":{}}`, ""},
+		{`{"Policy4":{"description":"xKEEN","mark":"00000ABC","table4":4096,"table6":4096}}`, "abc"},
+		{`{"Policy2":{"description":"Xkeen","mark":"1234","table4":4096,"table6":4096}}`, "1234"},
+		{`{"Policy0":{"description":"Xkeen","mark":"ffffffff","table4":4096,"table6":4096}}`, "ffffffff"},
+		{`{"Policy0":{"description":"Xkeen +","mark":"f","table4":4096,"table6":4096}}`, ""},
+		{`{"Policy0":{"description":"Xkeen","mark":"f","mark":"b","table4":4096,"table6":4096}}`, ""},
+		{`{"Policy0":{"description":"Xkeen","mark":"f","table4":4096,"table6":4096},"Policy0":{}}`, ""},
 		{strings.Replace(guardRCI, "Work", "XKEEN", 1), ""},
 		{strings.Replace(guardRCI, "ffffaab", "0FFFFAAA", 1), ""},
 		{`{"Policy0":{"description":"Xkeen","mark":123}}`, ""},
@@ -77,12 +84,12 @@ func TestGuardCheckAndRestore(t *testing.T) {
 	for i, body := range []string{guardV4, guardV6} {
 		f := guardFamilies[i]
 		want := "*filter\n:BLANC_GUARD - [0:0]\n" + body + "-I FORWARD 1 -i br0 -m connmark --mark 0xffffaaa -j BLANC_GUARD\nCOMMIT\n"
-		v, err := f.parse(guardBase + guardEstablished)
+		v, err := f.parse(guardBase+guardEstablished, "br0")
 		if err != nil || !v.empty() || v.restore(f, "ffffaaa") != want {
 			t.Fatalf("install %d: %v\n%s", i, err, v.restore(f, "ffffaaa"))
 		}
 		ok := guardHeader + guardJump + guardEstablished + body
-		v, err = f.parse(ok)
+		v, err = f.parse(ok, "br0")
 		if err != nil || !v.active(f, "ffffaaa") || v.active(f, "ffffaab") {
 			t.Fatalf("verification %d: %v, %v", i, v, err)
 		}
@@ -98,7 +105,7 @@ func TestGuardCheckAndRestore(t *testing.T) {
 			strings.Replace(ok, "-o br0", "-m dscp --dscp 0x01", 1),
 			ok + "-A BLANC_GUARD -j RETURN\n",
 		} {
-			v, err = f.parse(bad)
+			v, err = f.parse(bad, "br0")
 			if err != nil || v.active(f, "ffffaaa") {
 				t.Errorf("missed repairable drift: %v\n%s", err, bad)
 			}
@@ -113,7 +120,7 @@ func TestGuardCheckAndRestore(t *testing.T) {
 			strings.Replace(ok, "-i br0", "-i br1", 1),
 			strings.Replace(ok, "0xffffaaa", "0x0", 1),
 		} {
-			if _, err := f.parse(foreign); err == nil {
+			if _, err := f.parse(foreign, "br0"); err == nil {
 				t.Errorf("unsafe to rewrite:\n%s", foreign)
 			}
 		}
@@ -134,6 +141,10 @@ type guardFixture struct {
 
 func (s *guardFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 	s.reads++
+	if req.Method == "GET" && req.URL.String() == "http://127.0.0.1:79/rci/show/interface" {
+		data := strings.NewReplacer("GigabitEthernet0/Vlan2", "PPPoE0", "10.13.6.9", "192.168.1.1", "255.255.254.0", "255.255.255.0").Replace(fixtureInterfaces)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data)), Header: make(http.Header)}, nil
+	}
 	if req.Method != "GET" || req.URL.String() != "http://127.0.0.1:79/rci/show/ip/policy" {
 		s.t.Errorf("unexpected request %s %s", req.Method, req.URL)
 	}
@@ -148,6 +159,9 @@ func (s *guardFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func (s *guardFixture) run(stdin, name string, args ...string) (string, error) {
 	command := name + " " + strings.Join(args, " ")
+	if command == "/opt/sbin/ip -o -4 addr show" {
+		return "28: br0 inet 192.168.1.1/24 scope global br0", nil
+	}
 	s.commands = append(s.commands, command)
 	if command == s.fail {
 		return "", errors.New("private firewall data")
@@ -187,7 +201,11 @@ func guardTest(t *testing.T) (*Guard, *guardFixture) {
 		s.table[i] = guardBase + guardEstablished
 		s.after[i] = guardHeader + guardJump + guardEstablished + body
 	}
-	return &Guard{dir: t.TempDir(), run: s.run, transport: s}, s
+	sysNet := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sysNet, "br0", "bridge"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return &Guard{dir: t.TempDir(), run: s.run, transport: s, sysNet: sysNet, xkeen: filepath.Join(sysNet, "S05xkeen")}, s
 }
 
 func TestGuardLifecycle(t *testing.T) {
@@ -206,7 +224,7 @@ func TestGuardLifecycle(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal("permissions", info, err)
 	}
-	if data, err := os.ReadFile(state); err != nil || string(data) != "ffffaaa\n" {
+	if data, err := os.ReadFile(state); err != nil || !strings.Contains(string(data), `"mark":"ffffaaa"`) {
 		t.Fatalf("marker: %q %v", data, err)
 	}
 	for _, suffix := range []string{"", "6"} {
@@ -398,7 +416,7 @@ func TestGuardRotationPreservesPreviousMarkUntilVerified(t *testing.T) {
 			if err := g.Ensure(); err == nil {
 				t.Fatal("false rotation success")
 			}
-			if data, err := os.ReadFile(g.path()); err != nil || string(data) != "ffffaaa\n" {
+			if data, err := os.ReadFile(g.path()); err != nil || !strings.Contains(string(data), `"mark":"ffffaaa"`) {
 				t.Errorf("lost old marker: %q %v", data, err)
 			}
 			if fail == "/opt/sbin/ip6tables -w -t filter -S" {
@@ -413,7 +431,7 @@ func TestGuardRotationPreservesPreviousMarkUntilVerified(t *testing.T) {
 			if err := g.Ensure(); err != nil || s.table != newRules || !g.Status().Active {
 				t.Errorf("retry did not repair original chain: %v", err)
 			}
-			if data, err := os.ReadFile(g.path()); err != nil || string(data) != "ab00\n" {
+			if data, err := os.ReadFile(g.path()); err != nil || !strings.Contains(string(data), `"mark":"ab00"`) || strings.Contains(string(data), `"pending"`) {
 				t.Errorf("missing verified marker: %q %v", data, err)
 			}
 		})
@@ -480,7 +498,7 @@ func TestGuardFailedOffPreservesPartialRotation(t *testing.T) {
 			if err := g.Set(false); err == nil || s.table != s.after || len(restored) != tc.restored {
 				t.Fatalf("failed off: %v, restored %v", err, restored)
 			}
-			if data, err := os.ReadFile(g.path()); err != nil || string(data) != "ffffaaa\n" {
+			if data, err := os.ReadFile(g.path()); err != nil || !strings.Contains(string(data), `"mark":"ffffaaa"`) {
 				t.Fatalf("changed marker: %q %v", data, err)
 			}
 		})
@@ -503,7 +521,7 @@ func TestGuardConcurrentAndCLI(t *testing.T) {
 		// Each caller has a private command log. The shared state between
 		// processes is the directory, not Go memory protected by flock.
 		own := &guardFixture{t: t, code: 200, rci: guardRCI, table: s.table}
-		other := &Guard{dir: g.dir, run: own.run, transport: own}
+		other := &Guard{dir: g.dir, run: own.run, transport: own, sysNet: g.sysNet, xkeen: g.xkeen}
 		wg.Go(func() {
 			if err := other.Ensure(); err != nil {
 				t.Error(err)
@@ -706,7 +724,7 @@ func TestGuardRotationCannotAdoptForeignChainOnRetry(t *testing.T) {
 		if err := g.Ensure(); err == nil || s.table != before {
 			t.Fatal("rotation changed rules despite a conflict", err)
 		}
-		if data, err := os.ReadFile(g.path()); err != nil || string(data) != "ffffaaa\n" {
+		if data, err := os.ReadFile(g.path()); err != nil || !strings.Contains(string(data), `"mark":"ffffaaa"`) {
 			t.Fatalf("changed prior ownership proof: %q %v", data, err)
 		}
 	}
@@ -752,14 +770,14 @@ func TestGuardRCIOutageAfterPartialRotation(t *testing.T) {
 			if !strings.Contains(s.tested[other], "-I FORWARD 1 -i br0 -m connmark --mark 0xab00 -j BLANC_GUARD\n") || s.table != s.after {
 				t.Fatal("missing family not restored from the verified live chain")
 			}
-			if data, err := os.ReadFile(g.path()); err != nil || string(data) != "ffffaaa\n" {
+			if data, err := os.ReadFile(g.path()); err != nil || !strings.Contains(string(data), `"mark":"ffffaaa"`) {
 				t.Fatalf("persisted a mark without RCI: %q %v", data, err)
 			}
 			s.code = 200
 			if err := g.Ensure(); err != nil || !g.Status().Active {
 				t.Fatal("RCI recovery", err)
 			}
-			if data, err := os.ReadFile(g.path()); err != nil || string(data) != "ab00\n" {
+			if data, err := os.ReadFile(g.path()); err != nil || !strings.Contains(string(data), `"mark":"ab00"`) || strings.Contains(string(data), `"pending"`) {
 				t.Fatalf("did not save confirmed mark: %q %v", data, err)
 			}
 		})

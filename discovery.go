@@ -41,7 +41,7 @@ type routerDiscovery struct {
 }
 
 func (g *Guard) discovery() routerDiscovery {
-	return routerDiscovery{transport: g.transport, run: g.run, sysNet: "/sys/class/net", xkeen: "/opt/etc/init.d/S05xkeen"}
+	return routerDiscovery{transport: g.transport, run: g.run, sysNet: g.sysNet, xkeen: g.xkeen}
 }
 
 func entwareArch(arch string) string {
@@ -279,10 +279,10 @@ var (
 
 // S05xkeen is a shell script. Never source it or expand a value. XKeen's
 // default only applies if there is no name_policy assignment at all.
-func xkeenPolicyName(path string) (string, error) {
+func xkeenScript(path string) (string, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return "Xkeen", nil
+		return "", nil
 	}
 	const limit = 1 << 20
 	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
@@ -297,7 +297,36 @@ func xkeenPolicyName(path string) (string, error) {
 	if err != nil || len(data) > limit {
 		return "", errPolicyName
 	}
-	return literalPolicyName(strings.ReplaceAll(string(data), "\r\n", "\n"))
+	return strings.ReplaceAll(string(data), "\r\n", "\n"), nil
+}
+
+func xkeenPolicyName(path string) (string, error) {
+	script, err := xkeenScript(path)
+	if err != nil {
+		return "", err
+	}
+	return literalSetting(script, "name_policy", policyVariable, "Xkeen")
+}
+
+// Disallow reassignment and commands that replace a setting, while
+// accepting ordinary reads and XKeen's inject_var table_mark "$table_mark".
+func proxyVariable(key string) *regexp.Regexp {
+	return regexp.MustCompile(`(^|[^[:alnum:]_])` + key + `[ \t]*[+:?]?=|\b(unset|read|local|typeset|declare)[ \t]+[^;|&]*\b` + key + `\b`)
+}
+
+var (
+	tableIDVar   = proxyVariable("table_id")
+	tableMarkVar = proxyVariable("table_mark")
+)
+
+func proxySettings(path string) bool {
+	script, err := xkeenScript(path)
+	if err != nil {
+		return false
+	}
+	id, e1 := literalSetting(script, "table_id", tableIDVar, "")
+	mark, e2 := literalSetting(script, "table_mark", tableMarkVar, "")
+	return e1 == nil && e2 == nil && id == "111" && mark == "0x111"
 }
 
 func simpleSetting(line string) bool {
@@ -309,7 +338,7 @@ func simpleSetting(line string) bool {
 // Only an assignment in the initial block of simple settings is authoritative.
 // Keep scanning the rest for ambiguity, including a second assignment split
 // across lines. Never treat data in a here-document as a setting.
-func literalPolicyName(script string) (string, error) {
+func literalSetting(script, key string, variable *regexp.Regexp, fallback string) (string, error) {
 	var name string
 	initial := true
 	for script != "" {
@@ -325,7 +354,7 @@ func literalPolicyName(script string) (string, error) {
 			// A trailing backslash in a comment does not join the next
 			// line. Check each physical line as well as the joined form.
 			for {
-				if policyVariable.MatchString(line) {
+				if variable.MatchString(line) {
 					return "", errPolicyName
 				}
 				part, more := strings.CutSuffix(line, "\\")
@@ -337,17 +366,19 @@ func literalPolicyName(script string) (string, error) {
 			}
 			// The comment may also hide the start of a split assignment.
 			joined := logical.String()
-			if policyVariable.MatchString(joined) || strings.Contains(joined, "name_policy=") {
+			if variable.MatchString(joined) || strings.Contains(joined, key+"=") {
 				return "", errPolicyName
 			}
 			continue
 		}
 		line = strings.TrimRight(line, " \t")
-		if !policyVariable.MatchString(line) {
-			initial = initial && simpleSetting(line)
+		if !variable.MatchString(line) {
+			// A stock S05xkeen has this exact assignment before its UDP
+			// settings. Treat it as opaque text, never execute it.
+			initial = initial && (simpleSetting(line) || key != "name_policy" && line == `_uname_r="$(uname -r)"`)
 			continue
 		}
-		value, ok := strings.CutPrefix(line, "name_policy=")
+		value, ok := strings.CutPrefix(line, key+"=")
 		if !initial || !ok || name != "" {
 			return "", errPolicyName
 		}
@@ -363,15 +394,19 @@ func literalPolicyName(script string) (string, error) {
 		name = value
 	}
 	if name == "" {
-		return "Xkeen", nil
+		return fallback, nil
 	}
 	return name, nil
+}
+
+func validPolicyTable(n uint32) bool {
+	return n != 0 && n != 111 && n != 43111 && (n < 253 || n > 255)
 }
 
 func policyTable(f configField) uint32 {
 	n, err := strconv.ParseUint(string(f.raw), 10, 32)
 	// Do not select the system, XKeen TPROXY or our local fallback tables.
-	if err != nil || n == 111 || n == 43111 || n >= 253 && n <= 255 {
+	if err != nil || !validPolicyTable(uint32(n)) {
 		return 0
 	}
 	return uint32(n)
@@ -386,6 +421,10 @@ func (d routerDiscovery) policy(ctx context.Context, p *routerProfile) error {
 	if err != nil {
 		return err
 	}
+	return p.readPolicy(data, name)
+}
+
+func (p *routerProfile) readPolicy(data []byte, name string) error {
 	var id, description, mark string
 	var v4, v6 uint32
 	marks := make(map[string]bool)
@@ -476,12 +515,8 @@ func findPolicyPermission(lines []string, policy, name string) (policyPermission
 	return result, nil
 }
 
-func (d routerDiscovery) provider(p routerProfile, interfaces []routerInterface) (string, error) {
-	data, err := d.run("", "/bin/ndmc", "-c", "show running-config")
-	if err != nil {
-		return "", errWANBinding
-	}
-	perm, err := findPolicyPermission(policyLines(data), p.Policy, p.PolicyName)
+func provider(p routerProfile, interfaces []routerInterface, lines []string) (string, error) {
+	perm, err := findPolicyPermission(lines, p.Policy, p.PolicyName)
 	if err != nil {
 		return "", err
 	}
@@ -509,18 +544,36 @@ func (d routerDiscovery) provider(p routerProfile, interfaces []routerInterface)
 	return perm.wan, nil
 }
 
-func (d routerDiscovery) discover(ctx context.Context) (routerProfile, error) {
+// Keep typed errors for early boot and reuse the same running snapshot for
+// provider verification and the saved-permission comparison.
+func (d routerDiscovery) profile(ctx context.Context, wan bool) (routerProfile, []string, error) {
 	p, interfaces, err := d.home(ctx)
 	if err != nil {
-		return routerProfile{Arch: entwareArch(runtime.GOARCH), Error: err.Error()}, err
+		return routerProfile{Arch: entwareArch(runtime.GOARCH), Error: err.Error()}, nil, err
 	}
 	if err = d.policy(ctx, &p); err != nil {
 		p.PolicyError = err.Error()
-		return p, nil
+		return p, nil, err
 	}
-	p.WAN, err = d.provider(p, interfaces)
+	if !wan {
+		return p, nil, nil
+	}
+	data, err := d.run("", "/bin/ndmc", "-c", "show running-config")
+	var lines []string
+	if err == nil {
+		lines = policyLines(data)
+	}
+	p.WAN, err = provider(p, interfaces, lines)
 	if err != nil {
 		p.WANError = err.Error()
 	}
-	return p, nil
+	return p, lines, err
+}
+
+func (d routerDiscovery) discover(ctx context.Context) (routerProfile, error) {
+	p, _, err := d.profile(ctx, true)
+	if p.Error == "" {
+		err = nil
+	}
+	return p, err
 }
