@@ -28,6 +28,16 @@ func trustedDir(path string, private bool) bool {
 		info.Mode().Perm()&0022 == 0 && (!private || info.Mode().Perm() == 0700)
 }
 
+// File.Sync protects file contents. Directory entries created by mkdir
+// and rename must also reach the volume before the update can proceed.
+func syncUpdateDir(path string) error {
+	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
 func updateFile(path string, limit int64) (*os.File, int64, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {

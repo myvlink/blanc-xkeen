@@ -424,3 +424,102 @@ func TestUpdateSignedTruncatedProgramNeverInstalls(t *testing.T) {
 		t.Fatalf("install count = %d, result = %v", w.installs, err)
 	}
 }
+
+func TestUpdateRequiresDurableBackupBeforeInstall(t *testing.T) {
+	for _, failure := range []string{"state", "staged", "published", "source", "none"} {
+		t.Run(failure, func(t *testing.T) {
+			w := testUpdater(t)
+			dir := w.dir()
+			backup, previous := filepath.Join(dir, "backup"), filepath.Join(dir, "previous")
+			work := filepath.Join(dir, "work")
+			staged := filepath.Join(work, "backup")
+			if err := os.MkdirAll(backup, 0700); err != nil {
+				t.Fatal(err)
+			}
+			writeConfigFile(t, filepath.Join(backup, "snapshot"), "old")
+			var calls []string
+			w.u.system.syncDir = func(path string) error {
+				var step string
+				switch path {
+				case filepath.Join(staged, "state"):
+					step = "state"
+				case staged:
+					step = "staged"
+				case dir, work:
+					if _, err := os.Lstat(filepath.Join(backup, "rollback.ipk")); err != nil {
+						return nil
+					}
+					if path == dir {
+						step = "published"
+					} else {
+						step = "source"
+					}
+					checkConfigFile(t, filepath.Join(previous, "snapshot"), "old")
+				default:
+					return nil
+				}
+				calls = append(calls, step)
+				if step == failure {
+					return os.ErrPermission
+				}
+				return nil
+			}
+			err := w.u.system.upgrade(nil, w.request())
+			if failure != "none" {
+				if err != errUpdateBackup || w.installs != 0 {
+					t.Fatalf("sync failed at %s, result = %v, installs = %d", failure, err, w.installs)
+				}
+				if failure == "published" || failure == "source" {
+					checkConfigFile(t, filepath.Join(previous, "snapshot"), "old")
+				} else {
+					checkConfigFile(t, filepath.Join(backup, "snapshot"), "old")
+				}
+				return
+			}
+			if err != nil || w.installs != 1 || !slices.Equal(calls, []string{"state", "staged", "published", "source"}) {
+				t.Fatalf("backup publication order %v, result = %v, installs = %d", calls, err, w.installs)
+			}
+			if _, err := os.Lstat(previous); !os.IsNotExist(err) {
+				t.Fatal("retained an extra backup")
+			}
+		})
+	}
+}
+
+func TestUpdateSyncsStatusAndTopLevelDirectoryBeforeLaunch(t *testing.T) {
+	for _, failure := range []string{"var", "status", "none"} {
+		t.Run(failure, func(t *testing.T) {
+			w := testUpdater(t)
+			id := w.check()
+			var calls []string
+			w.u.system.syncDir = func(path string) error {
+				step := "var"
+				if path == w.dir() {
+					step = "status"
+					if r, err := w.u.system.record(); err != nil || r.Target != fixtureNext || r.Result != "installing" {
+						t.Fatal("status was not staged")
+					}
+				} else if path != filepath.Dir(w.dir()) {
+					t.Fatalf("unexpected sync of %s", path)
+				}
+				calls = append(calls, step)
+				if step == failure {
+					return os.ErrPermission
+				}
+				return nil
+			}
+			launched := false
+			w.u.launch = func(*os.File, updateRequest) error {
+				launched = true
+				if !slices.Equal(calls, []string{"var", "status"}) {
+					t.Fatalf("launched before syncs: %v", calls)
+				}
+				return nil
+			}
+			err := w.u.Start(id, "r1")
+			if (err == nil) != (failure == "none") || launched != (failure == "none") {
+				t.Fatalf("launch=%t, err=%v", launched, err)
+			}
+		})
+	}
+}

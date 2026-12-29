@@ -36,6 +36,7 @@ type updateSystem struct {
 	client        releaseClient
 	run           func(context.Context, string, ...string) (string, error)
 	install       func(*os.File, string) error
+	syncDir       func(string) error
 	space         func(string) (int64, error)
 	home          func(context.Context) (routerProfile, []routerInterface, error)
 	https         func(context.Context, string, string) bool
@@ -59,7 +60,7 @@ var updateEnv = []string{
 
 func newUpdateSystem() updateSystem {
 	return updateSystem{root: "/opt", arch: entwareArch(runtime.GOARCH), client: newReleaseClient(),
-		run: runUpdateCommand, install: installPackage, space: updateSpace, home: newGuard().discovery().home,
+		run: runUpdateCommand, install: installPackage, space: updateSpace, syncDir: syncUpdateDir, home: newGuard().discovery().home,
 		https: panelHTTPS, healthTimeout: 60 * time.Second}
 }
 
@@ -193,18 +194,27 @@ func safeUpdateDir(path string) bool {
 
 // Keep the previous recovery copy until its replacement is complete. A
 // power loss between renames leaves the old copy intact under "previous".
-func publishBackup(dir, staged string) error {
+func (s updateSystem) publishBackup(staged string) error {
+	dir := s.dir()
+	if s.syncDir(filepath.Join(staged, "state")) != nil || s.syncDir(staged) != nil {
+		return errUpdateBackup
+	}
 	backup, previous := filepath.Join(dir, "backup"), filepath.Join(dir, "previous")
 	if !safeUpdateDir(backup) || !safeUpdateDir(previous) {
 		return errUpdateBackup
 	}
 	if trustedDir(backup, true) {
-		if os.RemoveAll(previous) != nil || os.Rename(backup, previous) != nil {
+		if os.RemoveAll(previous) != nil || os.Rename(backup, previous) != nil || s.syncDir(dir) != nil {
 			return errUpdateBackup
 		}
 	}
 	if os.Rename(staged, backup) != nil {
 		_ = os.Rename(previous, backup)
+		return errUpdateBackup
+	}
+	// The rename crosses two directories. Preserve the old copy until
+	// both sides have been synchronized successfully.
+	if s.syncDir(dir) != nil || s.syncDir(filepath.Dir(staged)) != nil {
 		return errUpdateBackup
 	}
 	return os.RemoveAll(previous)
@@ -280,7 +290,7 @@ func (s updateSystem) upgrade(lock *os.File, req updateRequest) error {
 	if !savedReleaseMatches(path, o) {
 		return errReleaseSignature
 	}
-	if publishBackup(dir, staged) != nil {
+	if s.publishBackup(staged) != nil {
 		return errUpdateBackup
 	}
 	if err := s.install(lock, path); err != nil {

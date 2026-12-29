@@ -124,6 +124,10 @@ func (s updateSystem) openDir(create bool) (*os.File, error) {
 	if !trustedDir(dir, true) {
 		return nil, errUpdateLaunch
 	}
+	// Repeat the parent sync on a later attempt if the first one failed.
+	if create && s.syncDir(filepath.Dir(dir)) != nil {
+		return nil, errUpdateLaunch
+	}
 	return os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 }
 
@@ -156,7 +160,10 @@ func (s updateSystem) save(target, result string, failure error) error {
 	if err != nil {
 		return err
 	}
-	return atomicWrite(filepath.Join(s.dir(), "status.json"), data, 0600)
+	if err := atomicWrite(filepath.Join(s.dir(), "status.json"), data, 0600); err != nil {
+		return err
+	}
+	return s.syncDir(s.dir())
 }
 
 func (s updateSystem) record() (updateRecord, error) {
