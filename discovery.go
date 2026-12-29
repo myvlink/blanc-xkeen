@@ -272,7 +272,6 @@ var (
 	errWANBinding    = errors.New("Не удалось подтвердить единственный явный канал провайдера в политике XKeen.")
 	errWANDefault    = errors.New("Основной маршрут ведёт к другому провайдеру. Проверьте канал для прямых исключений.")
 	initialSetting   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=('[^']*'|"([^"\\]|\\.)*"|[A-Za-z0-9_./:$-]*)([ \t]+#.*)?$`)
-	policyVariable   = regexp.MustCompile(`(^|[ \t;|&()])name_policy\b|[^[:alnum:]_$]name_policy[ \t]*[+:?]?=`)
 	policyLabel      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 	providerID       = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*([./][A-Za-z0-9][A-Za-z0-9_-]*)*$`)
 )
@@ -308,22 +307,31 @@ func xkeenPolicyName(path string) (string, error) {
 	return literalSetting(script, "name_policy", policyVariable, "Xkeen")
 }
 
+type settingPattern struct {
+	change, declaration, fragment *regexp.Regexp
+}
+
 // Disallow reassignment and commands that replace a setting, while
 // accepting ordinary reads and XKeen's inject_var table_mark "$table_mark".
-func proxyVariable(key string) (*regexp.Regexp, *regexp.Regexp) {
-	// The normal check requires command position. The second check is
-	// for uncertain command boundaries. Both require a literal name:
-	// in ip route add local ... table "$table_id", the argument is a read.
+func settingVariable(key string) settingPattern {
 	const command = `(^|[;|&(){}!]|\b(if|then|elif|else|while|until|do|command|builtin)\b)[ \t]*`
 	const environment = `([A-Za-z_][A-Za-z0-9_]*=[^;|&]*[ \t]+)?`
-	declaration := `(unset|read|local|typeset|declare)[ \t]+([^;|&]*[ \t]+)?['"]?` + key + `['"]?([ \t;|&()<>]|$)`
+	declaration := `((unset|read|local|typeset|declare)[ \t]+([^;|&]*[ \t]+)?|for[ \t]+)['"]?` + key + `['"]?([ \t;|&()<>]|$)`
 	assignment := `(^|[^[:alnum:]_])` + key + `[ \t]*[+:?]?=`
-	return regexp.MustCompile(assignment + "|" + command + environment + declaration), regexp.MustCompile(declaration)
+	if key == "name_policy" {
+		assignment = `(^|[ \t;|&()])name_policy\b|[^[:alnum:]_$]name_policy[ \t]*[+:?]?=`
+	}
+	return settingPattern{
+		change:      regexp.MustCompile(assignment + "|" + command + environment + declaration),
+		declaration: regexp.MustCompile(`\b` + declaration),
+		fragment:    regexp.MustCompile(declaration),
+	}
 }
 
 var (
-	tableIDVar, tableIDDeclaration     = proxyVariable("table_id")
-	tableMarkVar, tableMarkDeclaration = proxyVariable("table_mark")
+	policyVariable = settingVariable("name_policy")
+	tableIDVar     = settingVariable("table_id")
+	tableMarkVar   = settingVariable("table_mark")
 )
 
 func proxySettings(path string) bool {
@@ -345,7 +353,7 @@ func simpleSetting(line string) bool {
 // Only an assignment in the initial block of simple settings is authoritative.
 // Keep scanning the rest for ambiguity, including a second assignment split
 // across lines. Never treat data in a here-document as a setting.
-func literalSetting(script, key string, variable *regexp.Regexp, fallback string) (string, error) {
+func literalSetting(script, key string, variable settingPattern, fallback string) (string, error) {
 	var name string
 	assignment := key + "="
 	initial := true
@@ -361,13 +369,14 @@ func literalSetting(script, key string, variable *regexp.Regexp, fallback string
 			var logical strings.Builder
 			suffixes := 0
 			afterComment := -1
+			declaration := variable.declaration
 			// A trailing backslash in a comment does not join the next
 			// line. Check each physical line as well as the joined form.
 			for {
 				part, more := strings.CutSuffix(line, "\\")
 				logical.WriteString(part)
 				if strings.Contains(line, key) {
-					if variable.MatchString(line) {
+					if variable.change.MatchString(line) {
 						return "", errPolicyName
 					}
 					// Only exempt complete assignments to longer identifiers
@@ -380,8 +389,14 @@ func literalSetting(script, key string, variable *regexp.Regexp, fallback string
 						suffixes++
 					}
 				}
-				if afterComment < 0 && more && strings.Contains(part, "#") {
-					afterComment = logical.Len()
+				if more && strings.Contains(part, "#") {
+					if afterComment < 0 {
+						afterComment = logical.Len()
+					} else {
+						// A second comment can hide even the word boundary
+						// before a continued command. Do not assume it is quoted.
+						declaration = variable.fragment
+					}
 				}
 				if !more {
 					break
@@ -391,22 +406,21 @@ func literalSetting(script, key string, variable *regexp.Regexp, fallback string
 			// A comment can hide the start of a split key. Any additional
 			// assignment after joining is ambiguous, even inside a word.
 			joined := logical.String()
-			if strings.Contains(joined, key) && (variable.MatchString(joined) || strings.Count(joined, assignment) > suffixes) {
+			if strings.Contains(joined, key) && (variable.change.MatchString(joined) || strings.Count(joined, assignment) > suffixes) {
 				return "", errPolicyName
 			}
 			// A comment can mask a command boundary. Scan once from the
 			// first possible boundary, since later hashes may be quoted.
 			if afterComment >= 0 {
 				tail := joined[afterComment:]
-				if strings.Contains(tail, key) && (key == "table_id" && tableIDDeclaration.MatchString(tail) ||
-					key == "table_mark" && tableMarkDeclaration.MatchString(tail)) {
+				if strings.Contains(tail, key) && declaration.MatchString(tail) {
 					return "", errPolicyName
 				}
 			}
 			continue
 		}
 		line = strings.TrimRight(line, " \t")
-		if !strings.Contains(line, key) || !variable.MatchString(line) {
+		if !strings.Contains(line, key) || !variable.change.MatchString(line) {
 			// A stock S05xkeen has this exact assignment before its UDP
 			// settings. Treat it as opaque text, never execute it.
 			initial = initial && (simpleSetting(line) || key != "name_policy" && line == `_uname_r="$(uname -r)"`)

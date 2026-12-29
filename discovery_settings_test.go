@@ -1,7 +1,6 @@
 package main
 
 import (
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -20,7 +19,7 @@ ip route add local default dev lo table "$table_id"
 func TestXKeenSettings(t *testing.T) {
 	for _, setting := range []struct {
 		key, want, fallback string
-		variable            *regexp.Regexp
+		variable            settingPattern
 	}{
 		{"name_policy", "xkeen", "Xkeen", policyVariable},
 		{"table_id", "111", "", tableIDVar},
@@ -35,6 +34,7 @@ func TestXKeenSettings(t *testing.T) {
 			{"read", xkeenSettings + read, setting.want},
 			{"read after many comments", xkeenSettings + strings.Repeat("mode=auto # note\\\n", 8192) + read, setting.want},
 			{"local route after comment", xkeenSettings + "mode=auto # note\\\nip route add lo\\\ncal default dev lo table \"$table_id\"", setting.want},
+			{"ordinary argument ending in read", xkeenSettings + "mode=auto # note\\\necho thread table_id\n", setting.want},
 			{"longer identifier", xkeenSettings + "mode=auto \\\n  " + other + "\n", setting.want},
 			{"space before continuation", xkeenSettings + "mode=auto \\\n" + other, setting.want},
 		} {
@@ -46,6 +46,12 @@ func TestXKeenSettings(t *testing.T) {
 			})
 		}
 		for _, tc := range []struct{ name, script string }{
+			{"quoted read", xkeenSettings + "read -r \"" + key + "\" < settings.conf"},
+			{"quoted unset", xkeenSettings + "unset '" + key + "'"},
+			{"for loop", xkeenSettings + "for " + key + " in 112; do :; done"},
+			{"joined for loop", xkeenSettings + "mode=auto # note\\\nfo\\\nr " + key[:2] + "\\\n" + key[2:] + "; do :; done"},
+			{"quoted read after comment", xkeenSettings + "mode=auto # note\\\nre\\\nad -r \"" + key[:2] + "\\\n" + key[2:] + "\""},
+			{"quoted unset after two comments", xkeenSettings + "mode=auto # note\\\nother=1 # note\\\nun\\\nset '" + key[:2] + "\\\n" + key[2:] + "'"},
 			{"after command", "start_service\n" + key + "=" + setting.want},
 			{"late overwrite", xkeenSettings + read + key + "=Office"},
 			{"physical after comment", xkeenSettings + "mode=auto # note\\\n" + key + "=Office # note\\\nother=1"},

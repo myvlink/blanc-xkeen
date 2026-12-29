@@ -1051,6 +1051,26 @@ func TestBootUntrustedProxySettings(t *testing.T) {
 	}
 }
 
+func TestGuardRejectsOverwrittenXKeenSettings(t *testing.T) {
+	for _, change := range []string{
+		`read -r "name_policy" < settings.conf`, "unset 'name_policy'",
+		"for table_id in 112; do :; done", "for table_mark in 0x112; do :; done",
+	} {
+		t.Run(change, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.script(xkeenSettings)
+			d.cli("on", 0)
+			d.cli("boot-on", 0)
+			d.writes = nil
+			d.script(strings.Replace(xkeenSettings, "inject_var table_id", change+"\ninject_var table_id", 1))
+			d.cli("status", 1)
+			d.cli("ensure", 1)
+			d.cli("boot-on", 1)
+			d.noWrites()
+		})
+	}
+}
+
 func TestBootRejectsMaskedOrDuplicateProxyRules(t *testing.T) {
 	for _, rule := range []string{"103: from all fwmark 0x111/0xffffffff lookup 41100", "95: from all fwmark 0x0111 lookup 41100", "98: from all fwmark 0x111 lookup 111"} {
 		d := testGuardDevice(t)
