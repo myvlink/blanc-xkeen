@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
@@ -155,20 +156,58 @@ func (g *Guard) changeBootPolicy(p routerProfile, enable bool, approved [2]bootC
 	return errBootSave
 }
 
-// Normalize only for conflict detection. Ownership still requires the
-// complete canonical rule without an extra mask or other selectors.
-func ruleMark(fields []string) string {
-	i := slices.Index(fields, "fwmark")
-	if i < 0 || i+1 >= len(fields) {
-		return ""
+func rulePriority(field string) (uint64, bool) {
+	text, ok := strings.CutSuffix(field, ":")
+	n, err := strconv.ParseUint(text, 10, 32)
+	return n, ok && err == nil
+}
+
+func markValue(value string) (uint64, error) {
+	if hex, ok := strings.CutPrefix(value, "0x"); ok {
+		return strconv.ParseUint(hex, 16, 32)
 	}
-	value, _, _ := strings.Cut(fields[i+1], "/")
-	return guardMark(strings.TrimPrefix(value, "0x"))
+	return strconv.ParseUint(value, 10, 32)
+}
+
+// Before a protected lookup only the kernel local rule and selectors proven
+// disjoint are harmless. Unknown or inverted selectors could match. An
+// overlapping rule still needs an exact ownership check by the caller.
+func maySelectMark(f []string, target uint64, early bool) bool {
+	if slices.Equal(f, []string{"0:", "from", "all", "lookup", "local"}) {
+		return false
+	}
+	if len(f) < 6 || !slices.Equal(f[1:4], []string{"from", "all", "fwmark"}) {
+		return early
+	}
+	switch {
+	case len(f) == 6 && f[5] == "blackhole":
+	case len(f) == 7 && f[5] == "lookup":
+	case len(f) == 9 && f[5] == "iif" && bridgeID.MatchString(f[6]) && f[7] == "lookup":
+	default:
+		return early
+	}
+	value, maskText, masked := strings.Cut(f[4], "/")
+	mark, err := markValue(value)
+	if err != nil {
+		return early
+	}
+	mask := uint64(0xffffffff)
+	if masked {
+		mask, err = markValue(maskText)
+		if err != nil {
+			return early
+		}
+	}
+	return target&mask == mark&mask
 }
 
 // Check the exact RCI lookup per address family. Once denied, a miss must
 // terminate immediately at the matching blackhole, without a default route.
 func (g *Guard) checkBootRoutes(p routerProfile, locked bool) error {
+	target, err := strconv.ParseUint(p.Mark, 16, 32)
+	if err != nil || target == 0 {
+		return errBootRoute
+	}
 	for i, family := range []string{"-4", "-6"} {
 		table := strconv.FormatUint(uint64([2]uint32{p.Table4, p.Table6}[i]), 10)
 		out, err := g.run("", "/opt/sbin/ip", family, "rule", "show")
@@ -176,15 +215,23 @@ func (g *Guard) checkBootRoutes(p routerProfile, locked bool) error {
 			return errBootRoute
 		}
 		lookup, drop := -1, -1
+		var lookupPriority uint64
 		for n, line := range strings.Split(strings.TrimSpace(out), "\n") {
 			fields := strings.Fields(line)
-			if ruleMark(fields) != p.Mark {
+			if len(fields) == 0 {
+				continue
+			}
+			priority, ok := rulePriority(fields[0])
+			if !ok {
+				return errBootRoute
+			}
+			if !maySelectMark(fields, target, lookup < 0 || priority <= lookupPriority) {
 				continue
 			}
 			switch {
 			case lookup < 0 && slices.Equal(fields[1:], []string{"from", "all", "fwmark", "0x" + p.Mark, "lookup", table}):
-				lookup = n
-			case lookup >= 0 && drop < 0 && slices.Equal(fields[1:], []string{"from", "all", "fwmark", "0x" + p.Mark, "blackhole"}):
+				lookup, lookupPriority = n, priority
+			case lookup >= 0 && priority >= lookupPriority && drop < 0 && slices.Equal(fields[1:], []string{"from", "all", "fwmark", "0x" + p.Mark, "blackhole"}):
 				drop = n
 			default:
 				return errBootRoute
@@ -323,9 +370,89 @@ func (g *Guard) applyDirect(scripts [2]string, test bool) error {
 	return nil
 }
 
+// Recognize the connected route formats emitted by KeeneticOS. The
+// destination and device must also match the source policy, checked below.
+func connectedRoute(family string, f []string) bool {
+	if len(f) < 7 || f[1] != "dev" || !bridgeID.MatchString(f[2]) {
+		return false
+	}
+	addr, err := netip.ParseAddr(f[0])
+	if err != nil {
+		prefix, err := netip.ParsePrefix(f[0])
+		if err != nil || prefix.Bits() == 0 || prefix != prefix.Masked() {
+			return false
+		}
+		addr = prefix.Addr()
+	}
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLoopback() || addr.Is4In6() || addr.Zone() != "" {
+		return false
+	}
+	if family == "-4" {
+		if !addr.Is4() || !slices.Equal(f[3:6], []string{"scope", "link", "metric"}) {
+			return false
+		}
+		_, err := strconv.ParseUint(f[6], 10, 32)
+		return err == nil && (len(f) == 7 || len(f) == 8 && f[7] == "linkdown")
+	}
+	return family == "-6" && addr.Is6() && f[3] == "metric" && f[4] == "256" &&
+		(len(f) == 7 || len(f) == 8 && f[5] == "linkdown") && slices.Equal(f[len(f)-2:], []string{"pref", "medium"})
+}
+
+// An earlier XKeen lookup can bypass our local fallback. Besides its
+// loopback default, S05xkeen copies non-default routes from the policy.
+// Require one exact connected source per copy. Never replay route text.
+func (g *Guard) primaryProxyRoute(family string, policyTable uint32, table string) (bool, error) {
+	ready := false
+	copies := make(map[string]bool)
+	for line := range strings.SplitSeq(table, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		key := strings.Join(f, " ")
+		switch key {
+		case "local default dev lo", "local default dev lo scope host", "local default dev lo metric 1024 pref medium":
+			if ready {
+				return false, errBootLocal
+			}
+			ready = true
+		default:
+			if _, dup := copies[key]; dup || !connectedRoute(family, f) {
+				return false, errBootLocal
+			}
+			copies[key] = false
+		}
+	}
+	if len(copies) == 0 {
+		return ready, nil
+	}
+	if !validPolicyTable(policyTable) {
+		return false, errBootLocal
+	}
+	source, err := g.run("", "/opt/sbin/ip", family, "route", "show", "table", strconv.FormatUint(uint64(policyTable), 10))
+	if err != nil {
+		return false, errBootLocal
+	}
+	for line := range strings.SplitSeq(source, "\n") {
+		key := strings.Join(strings.Fields(line), " ")
+		if seen, ok := copies[key]; ok {
+			if seen {
+				return false, errBootLocal
+			}
+			copies[key] = true
+		}
+	}
+	for _, seen := range copies {
+		if !seen {
+			return false, errBootLocal
+		}
+	}
+	return ready, nil
+}
+
 // S05xkeen only recreates its primary table 111 when the policy has a default
 // WAN. Our lower-priority fallback is local-only, scoped to Home and 0x111.
-func (g *Guard) proxyPlan(family, bridge string, want bool) ([][]string, error) {
+func (g *Guard) proxyPlan(family, bridge string, policyTable uint32, want bool) ([][]string, error) {
 	ip := func(args ...string) (string, error) {
 		return g.run("", "/opt/sbin/ip", append([]string{family}, args...)...)
 	}
@@ -347,18 +474,33 @@ func (g *Guard) proxyPlan(family, bridge string, want bool) ([][]string, error) 
 		if len(f) == 0 {
 			continue
 		}
-		if !primaryRule && slices.Equal(f[1:], []string{"from", "all", "fwmark", "0x111", "lookup", "111"}) {
-			primaryRule = true
-		} else if f[0] != "110:" && ruleMark(f) == "111" {
+		priority, ok := rulePriority(f[0])
+		if !ok {
 			return nil, errBootLocal
 		}
-		if f[0] != "110:" && !slices.Contains(f, "43111") {
+		if priority < 110 && !primaryRule && slices.Equal(f[1:], []string{"from", "all", "fwmark", "0x111", "lookup", "111"}) {
+			primaryRule = true
+		} else if priority != 110 && maySelectMark(f, 0x111, priority < 110) {
+			return nil, errBootLocal
+		}
+		if priority != 110 && !slices.Contains(f, "43111") {
 			continue
 		}
 		if found || strings.Join(f, " ") != "110: from all fwmark 0x111 iif "+bridge+" lookup 43111" {
 			return nil, errBootLocal
 		}
 		found = true
+	}
+	ready := false
+	if primaryRule {
+		primary, err := ip("route", "show", "table", "111")
+		if err != nil {
+			return nil, errBootLocal
+		}
+		ready, err = g.primaryProxyRoute(family, policyTable, primary)
+		if err != nil && want {
+			return nil, err
+		}
 	}
 	if want == found && want == (t != "") {
 		return nil, nil
@@ -374,18 +516,7 @@ func (g *Guard) proxyPlan(family, bridge string, want bool) ([][]string, error) 
 	} else {
 		// Leave the local-only fallback until XKeen's primary rule and
 		// loopback route both exist. It cannot provide a route to a WAN.
-		primary, err := ip("route", "show", "table", "111")
-		if err != nil {
-			return nil, errBootLocal
-		}
-		ready := false
-		for line := range strings.SplitSeq(primary, "\n") {
-			f := strings.Fields(line)
-			if len(f) >= 4 && slices.Equal(f[:4], []string{"local", "default", "dev", "lo"}) {
-				ready = true
-			}
-		}
-		if !primaryRule || !ready {
+		if !ready {
 			return nil, nil
 		}
 		if found {
@@ -411,7 +542,7 @@ func (g *Guard) planBoot(saved guardBinding, mark string) (bootPlan, error) {
 		return plan, err
 	}
 	for i, family := range []string{"-4", "-6"} {
-		plan.local[i], err = g.proxyPlan(family, saved.Bridge, mark != "")
+		plan.local[i], err = g.proxyPlan(family, saved.Bridge, [2]uint32{saved.Table4, saved.Table6}[i], mark != "")
 		if err != nil {
 			return plan, err
 		}
@@ -555,7 +686,11 @@ func (g *Guard) setBoot(enable bool, expected *routerProfile) error {
 		if enable {
 			mark = p.Mark
 		}
-		plan, err := g.planBoot(saved, mark)
+		scope := saved
+		if saved.legacy() {
+			scope = p.guardBinding()
+		}
+		plan, err := g.planBoot(scope, mark)
 		if err != nil {
 			return err
 		}

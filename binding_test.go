@@ -14,13 +14,13 @@ import (
 // directory and apply the submitted xtables inputs to independent snapshots.
 type guardDevice struct {
 	*routerFixture
-	g                                             *Guard
-	filter, mangle, tested, route, rule           [2]string
-	bridge, policy, wan, mark, startup, failWrite string
-	table                                         [2]string
-	writes                                        []string
-	commands                                      []string
-	before                                        func(command string)
+	g                                                    *Guard
+	filter, mangle, tested, route, rule                  [2]string
+	bridge, policy, wan, mark, startup, failWrite        string
+	table, earlier, primaryRule, primaryRoute, connected [2]string
+	writes                                               []string
+	commands                                             []string
+	before                                               func(command string)
 }
 
 func testGuardDevice(t *testing.T) *guardDevice {
@@ -32,6 +32,9 @@ func testGuardDevice(t *testing.T) *guardDevice {
 	d.g = &Guard{dir: t.TempDir(), transport: f, run: d.run, sysNet: f.d.sysNet, xkeen: f.d.xkeen}
 	for i := range d.filter {
 		d.filter[i] = guardBase + guardEstablished
+		d.primaryRule[i] = "99: from all fwmark 0x111 lookup 111\n"
+		d.primaryRoute[i] = "local default dev lo scope host\n"
+		d.connected[i] = [2]string{"10.13.6.0/23 dev br5 scope link metric 1000\n", "fe80::/64 dev ra0 metric 256 pref medium\n"}[i]
 		d.mangle[i] = "-A PREROUTING -j _NDM_HOTSPOT_PREROUTING_MANGL\n"
 	}
 	return d
@@ -83,16 +86,16 @@ func (d *guardDevice) run(stdin, name string, args ...string) (string, error) {
 		table := d.table[i]
 		switch strings.Join(args[1:], " ") {
 		case "rule show":
-			return "0: from all lookup local\n99: from all fwmark 0x111 lookup 111\n100: from all fwmark 0x" + d.mark + " lookup " + table + "\n101: from all fwmark 0x" + d.mark + " blackhole\n" + d.rule[i], nil
+			return "0: from all lookup local\n" + d.earlier[i] + d.primaryRule[i] + "100: from all fwmark 0x" + d.mark + " lookup " + table + "\n101: from all fwmark 0x" + d.mark + " blackhole\n" + d.rule[i], nil
 		case "route show table " + table:
 			if strings.Contains(d.running, "no permit global "+d.wan) {
-				return "10.13.6.0/23 dev br5 scope link metric 1000", nil
+				return d.connected[i], nil
 			}
-			return "default dev ppp2", nil
+			return "default dev ppp2\n" + d.connected[i], nil
 		case "route show table 43111":
 			return d.route[i], nil
 		case "route show table 111":
-			return "local default dev lo scope host\n", nil
+			return d.primaryRoute[i], nil
 		case "route add local default dev lo table 43111 proto 199":
 			if err := write(); err != nil {
 				return "", err
@@ -1040,6 +1043,163 @@ func TestBootOffAfterHotspotRemoval(t *testing.T) {
 				}
 			}
 			d.cli("off", 0)
+		})
+	}
+}
+
+func TestBootRejectsEarlierRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		family int
+		rule   string
+	}{
+		{"policy masked", 0, "95: from all fwmark 0x1a00/0xff00 lookup 55555"},
+		{"proxy masked", 1, "95: from all fwmark 0x100/0xf00 lookup 55555"},
+		{"policy masked ignored bits", 1, "95: from all fwmark 0x1aff/0xff00 lookup 55555"},
+		{"zero mask", 0, "95: from all fwmark 0x0/0x0 lookup 55555"},
+		{"broad main", 0, "90: from all lookup main"},
+		{"inverted", 1, "90: not from all fwmark 0x2 lookup main"},
+		{"unknown iif", 0, "90: from all iif br5 lookup main"},
+		{"unknown selector", 1, "90: from all uidrange 0-9999 lookup main"},
+		{"mask parse error", 1, "95: from all fwmark 0x2/broken lookup main"},
+	} {
+		for _, stage := range []string{"boot-on", "status"} {
+			t.Run(tc.name+"/"+stage, func(t *testing.T) {
+				d := testGuardDevice(t)
+				d.cli("on", 0)
+				if stage == "status" {
+					d.cli("boot-on", 0)
+				}
+				d.earlier[tc.family] = tc.rule + "\n"
+				d.writes = nil
+				d.cli(stage, 1)
+				if stage == "status" {
+					d.cli("ensure", 1)
+				} else if _, err := os.Stat(d.g.bootPath()); !os.IsNotExist(err) {
+					t.Fatal("claimed a conflicting route")
+				}
+				d.noWrites()
+			})
+		}
+	}
+}
+
+func TestBootAcceptsIndependentPriorities(t *testing.T) {
+	d := testGuardDevice(t)
+	for i := range d.earlier {
+		d.earlier[i] = "95: from all fwmark 0x8000/0xf000 lookup 55555\n"
+		d.rule[i] = "102: from all fwmark 0x1a2c lookup 4098\n103: from all fwmark 0x1a2c blackhole\n"
+	}
+	d.primaryRule[0], d.primaryRoute[0] = "", ""
+	d.primaryRoute[1] = "fe80::/64 dev ra0 metric 256 pref medium\nlocal default dev lo metric 1024 pref medium\n"
+	d.cli("on", 0)
+	d.cli("boot-on", 0)
+	for i := range d.rule {
+		d.rule[i] = "102: from all fwmark 0x1a2c lookup 4098\n103: from all fwmark 0x1a2c blackhole\n" + d.rule[i] + "32766: from all lookup main\n"
+	}
+	d.writes = nil
+	d.cli("status", 0)
+	d.cli("ensure", 0)
+	d.noWrites()
+}
+
+func TestBootRequiresLocalPrimaryTPROXY(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		family int
+		route  string
+	}{
+		{"v4 default", 0, "default dev ppp0"},
+		{"v6 default", 1, "default via 2001:db8::1 dev eth3"},
+		{"specific prefix", 0, "192.0.2.0/24 dev ppp0\nlocal default dev lo scope host"},
+		{"unsafe local default", 1, "local default dev lo via 2001:db8::1"},
+		{"link local via", 1, "fe80::/64 via 2001:db8::1 dev eth3\nlocal default dev lo metric 1024 pref medium"},
+	} {
+		for _, stage := range []string{"boot-on", "status"} {
+			t.Run(tc.name+"/"+stage, func(t *testing.T) {
+				d := testGuardDevice(t)
+				d.cli("on", 0)
+				if stage == "status" {
+					d.cli("boot-on", 0)
+				}
+				d.primaryRoute[tc.family] = tc.route + "\n"
+				d.writes = nil
+				d.cli(stage, 1)
+				if stage == "status" {
+					d.cli("ensure", 1)
+				}
+				d.noWrites()
+			})
+		}
+	}
+}
+
+func TestBootProtectsGapBeforeFallback(t *testing.T) {
+	for _, early := range []string{"105: from all lookup main", "105: not from all fwmark 0x2 lookup main", "105: from all fwmark 0x100/0xf00 lookup 12345"} {
+		d := testGuardDevice(t)
+		d.cli("on", 0)
+		d.rule[1] = early + "\n"
+		d.writes = nil
+		d.cli("boot-on", 1)
+		d.noWrites()
+	}
+}
+
+func TestBootEmptyXKeenTableKeepsFallback(t *testing.T) {
+	d := testGuardDevice(t)
+	d.primaryRoute[0], d.primaryRoute[1] = "", "fe80::/64 dev ra0 metric 256 pref medium\n"
+	d.cli("on", 0)
+	d.cli("boot-on", 0)
+	d.cli("status", 0)
+	rule, route := d.rule, d.route
+	d.cli("boot-off", 0)
+	if d.rule != rule || d.route != route {
+		t.Fatal("removed fallback before XKeen loopback route appeared")
+	}
+	d.cli("off", 0)
+}
+
+func TestBootAcceptsOnlyConnectedCopiesInPrimary(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		family         int
+		copied, source string
+		valid          bool
+	}{
+		{"home", 0, "10.13.6.0/23 dev br5 scope link metric 1000", "10.13.6.0/23 dev br5 scope link metric 1000", true},
+		{"peer", 0, "192.0.2.11 dev ppp0 scope link metric 1000", "192.0.2.11   dev ppp0 scope link metric 1000", true},
+		{"ethernet", 0, "192.168.80.0/24 dev eth3 scope link metric 1000", "192.168.80.0/24 dev eth3 scope link metric 1000", true},
+		{"link down", 1, "fe80::/64 dev ra0 metric 256 linkdown pref medium", "fe80::/64 dev ra0 metric 256 linkdown pref medium", true},
+		{"v6 host", 1, "2001:db8::9 dev ezcfg0 metric 256 linkdown pref medium", "2001:db8::9 dev ezcfg0 metric 256 linkdown pref medium", true},
+		{"duplicate source", 0, "192.0.2.11 dev ppp0 scope link metric 1000", "192.0.2.11 dev ppp0 scope link metric 1000\n192.0.2.11 dev ppp0 scope link metric 1000", false},
+		{"wrong family", 0, "2001:db8::1 dev ppp0 scope link metric 1000", "2001:db8::1 dev ppp0 scope link metric 1000", false},
+		{"different interface", 0, "10.13.6.0/23 dev eth3 scope link metric 1000", "10.13.6.0/23 dev br5 scope link metric 1000", false},
+		{"different ipv6 interface", 1, "fe80::/64 dev ra0 metric 256 pref medium", "fe80::/64 dev eth3 metric 256 pref medium", false},
+		{"different prefix", 0, "10.13.6.0/22 dev br5 scope link metric 1000", "10.13.6.0/23 dev br5 scope link metric 1000", false},
+		{"without scope", 0, "192.0.2.11 dev ppp0 metric 1000", "192.0.2.11 dev ppp0 metric 1000", false},
+		{"via", 0, "192.0.2.11 via 192.0.2.1 dev ppp0 scope link metric 1000", "192.0.2.11 via 192.0.2.1 dev ppp0 scope link metric 1000", false},
+		{"v4 any", 0, "0.0.0.0/0 dev ppp0 scope link metric 1000", "0.0.0.0/0 dev ppp0 scope link metric 1000", false},
+		{"v6 any", 1, "::/0 dev eth3 metric 256 pref medium", "::/0 dev eth3 metric 256 pref medium", false},
+		{"unexpected option", 0, "192.0.2.11 dev ppp0 scope link metric 1000 onlink", "192.0.2.11 dev ppp0 scope link metric 1000 onlink", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testGuardDevice(t)
+			d.primaryRoute[tc.family] += tc.copied + "\n"
+			d.connected[tc.family] = tc.source + "\n"
+			d.cli("on", 0)
+			d.writes = nil
+			if !tc.valid {
+				d.cli("boot-on", 1)
+				d.noWrites()
+				return
+			}
+			d.cli("boot-on", 0)
+			d.cli("status", 0)
+			d.writes = nil
+			d.connected[tc.family] = ""
+			d.cli("status", 1)
+			d.cli("ensure", 1)
+			d.noWrites()
 		})
 	}
 }

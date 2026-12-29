@@ -277,7 +277,7 @@ func TestBootLocalRoute(t *testing.T) {
 			return "", nil
 		}
 		local := func(mode string, want, repair bool) error {
-			cmds, err := g.proxyPlan(mode, "br0", want)
+			cmds, err := g.proxyPlan(mode, "br0", 4096, want)
 			if err != nil {
 				return err
 			}
