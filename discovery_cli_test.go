@@ -189,17 +189,24 @@ func (c cancelOnRetry) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestListenHomeNeverBindsWhenAmbiguous(t *testing.T) {
-	f := testRouter(t)
-	f.interfaces = strings.Replace(f.interfaces, "Guest", "Home", 1)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	f.d.transport = cancelOnRetry{f, cancel}
-	defer cancel()
-	_, _, err := f.d.listenHome(ctx, func(network, addr string) (net.Listener, error) {
-		t.Fatalf("unsafe bind %s %s", network, addr)
-		return nil, nil
-	}, time.Millisecond)
-	if !errors.Is(err, context.Canceled) || len(f.reads) != 2 {
-		t.Fatal("no retry or cancellation", err, f.reads)
+	for _, tc := range []struct{ name, old, next string }{
+		{"two Home aliases", "Guest", "Home"},
+		{"guest subnet inside Home", "192.168.80.1", "10.13.7.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testRouter(t)
+			f.interfaces = strings.Replace(f.interfaces, tc.old, tc.next, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			f.d.transport = cancelOnRetry{f, cancel}
+			defer cancel()
+			_, _, err := f.d.listenHome(ctx, func(network, addr string) (net.Listener, error) {
+				t.Fatalf("unsafe bind %s %s", network, addr)
+				return nil, nil
+			}, time.Millisecond)
+			if !errors.Is(err, context.Canceled) || len(f.reads) != 2 {
+				t.Fatal("no retry or cancellation", err, f.reads)
+			}
+		})
 	}
 }
 

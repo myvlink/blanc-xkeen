@@ -499,3 +499,99 @@ func TestDetectEntwareTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoverRejectsOverlappingSegments(t *testing.T) {
+	// Home is 10.13.6.9/23. Its source filter alone would also accept a
+	// guest at 10.13.7.10 whenever a second segment uses 10.13.7.0/24.
+	for _, tc := range []struct {
+		name, address, mask, bits string
+		rci, linux                bool
+	}{
+		{"guest in both sources", "10.13.7.1", "255.255.255.0", "24", true, true},
+		{"guest in RCI only", "10.13.7.1", "255.255.255.0", "24", true, false},
+		{"guest in Linux only", "10.13.7.1", "255.255.255.0", "24", false, true},
+		{"larger guest in RCI", "10.13.4.1", "255.255.252.0", "22", true, false},
+		{"larger guest in Linux", "10.13.4.1", "255.255.252.0", "22", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testRouter(t)
+			if tc.rci {
+				f.interfaces = strings.NewReplacer("192.168.80.1", tc.address, "255.255.255.0", tc.mask).Replace(f.interfaces)
+			}
+			if tc.linux {
+				f.addresses = strings.Replace(f.addresses, "192.168.80.1/24 brd 192.168.80.255", tc.address+"/"+tc.bits, 1)
+			}
+			f.rejectLAN()
+		})
+	}
+}
+
+func TestDiscoverOverlappingProviderAddress(t *testing.T) {
+	f := testRouter(t)
+	f.interfaces = strings.Replace(f.interfaces, "203.0.113.2", "10.13.6.20", 1)
+	f.rejectLAN()
+	f = testRouter(t)
+	f.addresses += "39: vlan27 inet 10.13.4.6/22 brd 10.13.7.255 scope global vlan27\n"
+	f.rejectLAN()
+}
+
+func TestDiscoverIgnoresUnrelatedTunnelRoutesAndAdjacentSegments(t *testing.T) {
+	f := testRouter(t)
+	f.interfaces = strings.Replace(f.interfaces, "{", `{"Tunnel1":{"id":"Tunnel1","type":"Wireguard","address":"10.60.2.1","mask":"255.0.0.0"},`, 1)
+	f.interfaces = strings.Replace(f.interfaces, "192.168.80.1", "10.13.8.1", 1)
+	f.addresses = strings.NewReplacer("192.168.80.1", "10.13.8.1", "192.168.80.255", "10.13.8.255").Replace(f.addresses)
+	f.addresses += "39: tun1 inet 10.60.2.1/8 scope global tun1\n40: ppp3 inet 10.61.2.1 peer 10.13.6.1/32 scope global ppp3\n"
+	if p := f.detect(); p.Bridge != "br5" || p.WANError != "" {
+		t.Fatal(p)
+	}
+}
+
+func TestDiscoverRejectsAmbiguousPolicyContexts(t *testing.T) {
+	for _, tc := range []struct{ name, script string }{
+		{"continued name", "name_poli\\\ncy=Office\n"},
+		{"multiple continuations", "n\\\name_po\\\nli\\\ncy=Office\n"},
+		{"continued overwrite", "name_policy=Xkeen\nname_poli\\\ncy=Office\n"},
+		{"continued value", "name_policy=Off\\\nice\n"},
+		{"assignment as command argument", "echo hello \\\nname_policy=Office\n"},
+		{"heredoc", "cat <<EOF\nname_policy=Office\nEOF\n"},
+		{"quoted heredoc", "cat <<-'END'\n\tname_policy=Office\n\tEND\n"},
+		{"multiline string", "value=\"first\nname_policy=Office\nlast\"\n"},
+		{"conditional", "if false; then\n  name_policy=Office\nfi\n"},
+		{"multiline expansion", "value=${other:-\nname_policy=Office\n}\n"},
+		{"non-shell whitespace", "\u00a0name_policy=Office\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testRouter(t)
+			// Both names exist. An accidental fallback would look valid in RCI.
+			f.policies = strings.Replace(f.policies, "secret-other-policy", "Office", 1)
+			f.running = strings.NewReplacer("secret-other-policy", "Office", "permit global PPPoE2", "permit global GigabitEthernet0/Vlan2").Replace(f.running)
+			f.script(tc.script)
+			f.rejectPolicy()
+		})
+	}
+}
+
+func TestDiscoverLiteralPolicyBeforeUnrelatedHereDocuments(t *testing.T) {
+	f := testRouter(t)
+	f.script(`#!/bin/sh
+# Variables
+PATH=/opt/bin:/opt/sbin:$PATH
+green='\033[0;32m'
+reset="\033[0m"
+
+name_client="client"
+name_app=app
+name_policy="Office"
+name_policy_full="Other"
+printf '%s\n' \
+  "$name_policy"
+cat <<'END'
+unrelated text
+END
+`)
+	f.policies = strings.Replace(f.policies, "Xkeen", "Office", 1)
+	f.running = strings.Replace(f.running, "XKEEN", "Office", 1)
+	if p := f.detect(); p.PolicyName != "Office" || p.WAN != "GigabitEthernet0/Vlan2" {
+		t.Fatal(p)
+	}
+}

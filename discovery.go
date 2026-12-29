@@ -61,6 +61,7 @@ var (
 	errRCIUnavailable = errors.New("Локальный RCI KeeneticOS недоступен. Повторите проверку.")
 	errRCIInvalid     = errors.New("Не удалось проверить ответ локального RCI KeeneticOS.")
 	errHome           = errors.New("Не удалось подтвердить единственный частный мост Home с корректным адресом и маской IPv4.")
+	errHomeOverlap    = errors.New("Подсеть Home пересекается с другим интерфейсом. Проверьте адреса и маски сегментов.")
 	errHomeBridge     = errors.New("Не удалось подтвердить адрес и маску Home на одном локальном мосту Linux.")
 	bridgeID          = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,14}$`)
 )
@@ -124,11 +125,20 @@ type routerInterface struct {
 	key, id, level, global, gateway string
 }
 
+func ipv4MaskBits(text string) int {
+	mask, err := netip.ParseAddr(text)
+	if err != nil || !mask.Is4() {
+		return 0
+	}
+	bits, _ := net.IPMask(mask.AsSlice()).Size()
+	return bits
+}
+
 func readHome(data []byte) (routerProfile, []routerInterface, error) {
 	var p routerProfile
 	var home string
 	var interfaces []routerInterface
-	addresses := make(map[string]int)
+	var otherNets []netip.Prefix
 	ids := make(map[string]int)
 	for _, item := range configFields(data) {
 		fields := configFields(item.raw)
@@ -139,14 +149,28 @@ func readHome(data []byte) (routerProfile, []routerInterface, error) {
 			global: string(fields["global"].raw), gateway: string(fields["defaultgw"].raw)}
 		interfaces = append(interfaces, iface)
 		address := fields["address"].text()
-		addresses[address]++
+		kind := fields["type"].text()
 		ids[iface.id]++
 		name := fields["interface-name"].text()
 		if !strings.EqualFold(name, "Home") {
+			// Compare connected segments, not wide tunnel routes. A local
+			// address assigned to any other interface is itself a conflict.
+			if ip, err := netip.ParseAddr(address); err == nil && ip.Is4() && !ip.IsUnspecified() {
+				bits := 32
+				if kind == "Bridge" || strings.HasSuffix(kind, "Ethernet") {
+					width := ipv4MaskBits(fields["mask"].text())
+					if width > 0 {
+						bits = width
+					} else if kind == "Bridge" {
+						return routerProfile{}, nil, errHome
+					}
+				}
+				otherNets = append(otherNets, netip.PrefixFrom(ip, bits))
+			}
 			continue
 		}
 		if home != "" || name != "Home" || iface.key != iface.id || !numberedID(iface.id, "Bridge") ||
-			fields["type"].text() != "Bridge" || iface.level != "private" || iface.global != "false" ||
+			kind != "Bridge" || iface.level != "private" || iface.global != "false" ||
 			iface.gateway != "" && iface.gateway != "false" {
 			return routerProfile{}, nil, errHome
 		}
@@ -155,18 +179,28 @@ func readHome(data []byte) (routerProfile, []routerInterface, error) {
 				return routerProfile{}, nil, errHome
 			}
 		}
-		mask, err := netip.ParseAddr(fields["mask"].text())
-		if err != nil || !mask.Is4() {
-			return routerProfile{}, nil, errHome
-		}
-		p.Prefix, _ = net.IPMask(mask.AsSlice()).Size()
+		p.Prefix = ipv4MaskBits(fields["mask"].text())
 		p.Address = address
 		home = iface.id
 	}
-	if _, err := p.network(); err != nil || home == "" || addresses[p.Address] != 1 || ids[home] != 1 {
+	lan, err := p.network()
+	if err != nil || home == "" || ids[home] != 1 {
 		return routerProfile{}, nil, errHome
 	}
+	for _, other := range otherNets {
+		if lan.Overlaps(other) {
+			return routerProfile{}, nil, errHomeOverlap
+		}
+	}
 	return p, interfaces, nil
+}
+
+func (d routerDiscovery) isBridge(name string) bool {
+	if !bridgeID.MatchString(name) {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(d.sysNet, name, "bridge"))
+	return err == nil && info.IsDir()
 }
 
 func (d routerDiscovery) linuxBridge(p routerProfile) (string, error) {
@@ -174,27 +208,38 @@ func (d routerDiscovery) linuxBridge(p routerProfile) (string, error) {
 	if err != nil || len(data) > 256<<10 {
 		return "", errHomeBridge
 	}
+	lan, err := p.network()
+	if err != nil {
+		return "", err
+	}
 	var bridge string
 	for line := range strings.SplitSeq(data, "\n") {
 		f := strings.Fields(line)
-		if len(f) < 4 || f[2] != "inet" || !strings.HasPrefix(f[3], p.Address+"/") {
+		if len(f) < 4 || f[2] != "inet" {
+			continue
+		}
+		if !strings.HasPrefix(f[3], p.Address+"/") {
+			// ip prints the local address first. A peer prefix is not a LAN.
+			addr, _, _ := strings.Cut(f[3], "/")
+			local, _ := netip.ParseAddr(addr)
+			other, _ := netip.ParsePrefix(f[3])
+			if lan.Contains(local) || other.Bits() > 0 && lan.Overlaps(other) &&
+				(slices.Contains(f[4:], "brd") || d.isBridge(f[1])) {
+				return "", errHomeOverlap
+			}
 			continue
 		}
 		scope := slices.Index(f, "scope")
 		index, ok := strings.CutSuffix(f[0], ":")
 		n, err := strconv.ParseUint(index, 10, 32)
-		if bridge != "" || !ok || err != nil || n == 0 || !bridgeID.MatchString(f[1]) ||
+		if bridge != "" || !ok || err != nil || n == 0 ||
 			f[3] != p.Address+"/"+strconv.Itoa(p.Prefix) || scope < 4 || scope+1 >= len(f) ||
 			f[scope+1] != "global" || slices.Contains(f[scope+2:], "scope") {
 			return "", errHomeBridge
 		}
 		bridge = f[1]
 	}
-	if bridge == "" {
-		return "", errHomeBridge
-	}
-	info, err := os.Stat(filepath.Join(d.sysNet, bridge, "bridge"))
-	if err != nil || !info.IsDir() {
+	if !d.isBridge(bridge) {
 		return "", errHomeBridge
 	}
 	return bridge, nil
@@ -225,6 +270,7 @@ var (
 	errPolicyBinding = errors.New("Нужна одна политика XKeen с уникальной меткой и отдельными таблицами IPv4 и IPv6.")
 	errWANBinding    = errors.New("Не удалось подтвердить единственный явный канал провайдера в политике XKeen.")
 	errWANDefault    = errors.New("Основной маршрут ведёт к другому провайдеру. Проверьте канал для прямых исключений.")
+	initialSetting   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=('[^']*'|"([^"\\]|\\.)*"|[A-Za-z0-9_./:$-]*)([ \t]+#.*)?$`)
 	policyVariable   = regexp.MustCompile(`(^|[ \t;|&()])name_policy\b|[^[:alnum:]_$]name_policy[ \t]*[+:?]?=`)
 	policyLabel      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 	providerID       = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*([./][A-Za-z0-9][A-Za-z0-9_-]*)*$`)
@@ -250,14 +296,48 @@ func xkeenPolicyName(path string) (string, error) {
 	if err != nil || len(data) > limit {
 		return "", errPolicyName
 	}
+	return literalPolicyName(strings.ReplaceAll(string(data), "\r\n", "\n"))
+}
+
+func simpleSetting(line string) bool {
+	line = strings.ReplaceAll(line, "${PATH}", "$PATH")
+	return initialSetting.MatchString(line) && !strings.Contains(line, "$(") &&
+		!strings.Contains(line, "${") && !strings.Contains(line, "`")
+}
+
+// Only an assignment in the initial block of simple settings is authoritative.
+// Keep scanning the rest for ambiguity, including a second assignment split
+// across lines. Never treat data in a here-document as a setting.
+func literalPolicyName(script string) (string, error) {
 	var name string
-	for line := range strings.SplitSeq(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") || !policyVariable.MatchString(line) {
+	initial := true
+	for script != "" {
+		var line string
+		line, script, _ = strings.Cut(script, "\n")
+		line = strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(line, "#") || line == "" {
+			continue
+		}
+		if strings.HasSuffix(line, "\\") {
+			initial = false
+			var logical strings.Builder
+			for strings.HasSuffix(line, "\\") {
+				logical.WriteString(strings.TrimSuffix(line, "\\"))
+				line, script, _ = strings.Cut(script, "\n")
+			}
+			logical.WriteString(line)
+			if policyVariable.MatchString(logical.String()) {
+				return "", errPolicyName
+			}
+			continue
+		}
+		line = strings.TrimRight(line, " \t")
+		if !policyVariable.MatchString(line) {
+			initial = initial && simpleSetting(line)
 			continue
 		}
 		value, ok := strings.CutPrefix(line, "name_policy=")
-		if !ok || name != "" {
+		if !initial || !ok || name != "" {
 			return "", errPolicyName
 		}
 		if i := strings.IndexByte(value, '#'); i > 0 && (value[i-1] == ' ' || value[i-1] == '\t') {
