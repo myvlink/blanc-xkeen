@@ -65,7 +65,9 @@ function signedOut(message = "") {
   $("choose-best").onclick = null;
   if (dialog.open) dialog.close();
   if (guardDialog.open) guardDialog.close();
-  $("guard-state").textContent = $("guard-error").textContent = "";
+  $("guard-state").textContent = $("guard-error").textContent = $("guard-target").textContent = "";
+  $("boot-state").textContent = $("boot-note").textContent = "";
+  renderProfile();
   source.value = search.value = password.value = "";
   $("list").replaceChildren();
   $("target").textContent = $("current").textContent = $("current-details").textContent = "";
@@ -129,29 +131,69 @@ function orderedLocations() {
   });
 }
 
+function homeReady() {
+  const p = state?.profile;
+  return !!(state?.guard && !state.homeError && p?.address && p.prefix && p.bridge && !p.error);
+}
+
+function policyReady() {
+  const p = state?.profile;
+  return homeReady() && !!(p.policy && p.policyName && p.mark && p.table4 && p.table6 && !p.policyError);
+}
+
+function providerReady() {
+  return policyReady() && !!state.profile.wan && !state.profile.wanError;
+}
+
 function guardProblem() {
   const g = state.guard;
-  return !g || !!g.error || g.enabled !== g.active || !!g.bootError || !!g.bootActive !== !!g.bootEnabled;
+  return !homeReady() || !!g.error || g.enabled !== g.active || !!g.bootError || !!g.bootActive !== !!g.bootEnabled
+    || (g.enabled && !policyReady()) || (!!g.bootEnabled && !providerReady());
+}
+
+function guardAllowed(enabled, boot = false) {
+  const g = state?.guard;
+  if (!g || state.probe.running) return false;
+  if (boot) {
+    return providerReady() && !state.bootMismatch && g.enabled && (!!g.bootEnabled || (enabled && g.active && !guardProblem()));
+  }
+  if (g.bootEnabled) return false;
+  return enabled ? policyReady() : homeReady() || !!state.emergencyOff;
+}
+
+function renderProfile() {
+  const p = state?.profile;
+  $("profile").hidden = !p;
+  $("profile-url").textContent = p?.url || "";
+  $("profile-arch").textContent = p?.arch || "";
+  $("profile-home").textContent = p?.address ? p.address + "/" + p.prefix + " · " + p.bridge : "";
+  $("profile-policy").textContent = p?.policy ? p.policyName + " · " + p.policy : "";
+  $("profile-mark").textContent = p?.mark ? "0x" + p.mark : "";
+  $("profile-tables").textContent = p?.table4 && p.table6 ? p.table4 + " / " + p.table6 : "";
+  $("profile-wan").textContent = p?.wan || "";
+  setError("profile-error", state?.homeError || p?.error || p?.policyError || p?.wanError);
 }
 
 function renderGuard() {
   const g = state.guard;
   const problem = guardProblem();
   const native = !!g?.bootEnabled;
-  const verified = !!g?.bootActive;
+  const active = !!g?.active && policyReady();
+  const verified = active && !!g.bootActive && providerReady();
   const bootProblem = !!g?.bootError || native !== verified;
   $("boot-row").dataset.state = !g || bootProblem ? "error" : verified ? "on" : "off";
   $("boot-state").textContent = !g || bootProblem ? "Не подтверждена" : verified ? "Включена · KeeneticOS" : "Выключена";
   $("boot-toggle").setAttribute("aria-checked", String(verified));
   $("boot-toggle").hidden = !g || bootProblem;
-  $("boot-note").textContent = !g ? "" : bootProblem ? g.bootError || "Проверьте политику Xkeen."
+  $("boot-note").textContent = !g ? "" : bootProblem ? g.bootError || "Проверьте настройки политики."
+    : !providerReady() ? "Для защиты при загрузке нужно подтвердить политику и канал провайдера."
     : verified ? "Доступ через провайдера ограничен до запуска Entware. Чтобы выключить Kill Switch, сначала отключите защиту при загрузке."
     : g.active ? "Ограничивает выход в интернет до запуска Entware и при отказе накопителя."
     : "Сначала включите Kill Switch.";
   $("guard-disable").textContent = native ? "Отключить при загрузке" : "Отключить";
   $("guard-panel").dataset.state = problem ? "error" : g.active ? "on" : "off";
   $("guard-toggle").hidden = problem;
-  $("guard-toggle").setAttribute("aria-checked", String(!!g?.active));
+  $("guard-toggle").setAttribute("aria-checked", String(active));
   $("guard-problem").hidden = !problem;
   $("guard-retry").hidden = !!g;
   $("guard-repair").hidden = $("guard-disable").hidden = !g;
@@ -159,13 +201,27 @@ function renderGuard() {
     $("guard-state").textContent = "Состояние не подтверждено";
     $("guard-error").textContent = "Проверьте статус Kill Switch перед сменой локации или возвратом из копии.";
   } else if (problem) {
-    $("guard-state").textContent = g.active ? "Ошибка · правила IPv4 и IPv6 действуют" : "Ошибка · защита не подтверждена";
-    const reason = g.error || (bootProblem ? "Проверьте защиту при загрузке." : "Состояние правил не соответствует настройке.");
+    $("guard-state").textContent = active ? "Ошибка · правила IPv4 и IPv6 действуют" : "Ошибка · защита не подтверждена";
+    const reason = !homeReady() ? "Проверьте параметры роутера."
+      : g.error || (bootProblem ? "Проверьте защиту при загрузке." : "Состояние правил не соответствует настройке.");
     $("guard-error").textContent = reason + " Смена локации и возврат из копии временно недоступны.";
   } else {
-    $("guard-state").textContent = g.active ? "Включён · IPv4 и IPv6" : "Выключен";
+    $("guard-state").textContent = g.active ? "Включён · IPv4 и IPv6" : policyReady() ? "Выключен" : "Нужна политика XKeen";
     $("guard-error").textContent = "";
   }
+}
+
+function renderControls() {
+  const running = state.probe.running;
+  const locked = running || !homeReady();
+  const native = !!state.guard?.bootEnabled;
+  $("renew").disabled = $("restore").disabled = running || guardProblem();
+  $("change").disabled = $("refresh").disabled = $("import-form").querySelector(".primary").disabled = locked;
+  $("probe").disabled = locked;
+  $("guard-repair").disabled = !guardAllowed(true, native);
+  $("guard-disable").disabled = !guardAllowed(false, native);
+  $("guard-toggle").disabled = !guardAllowed(!state.guard?.active);
+  $("boot-toggle").disabled = !guardAllowed(!native, true);
 }
 
 function renderProbe() {
@@ -175,12 +231,7 @@ function renderProbe() {
   showExit($("best-exit"), null);
   $("probe").hidden = p.running;
   $("probe-stop").hidden = !p.running;
-  $("renew").disabled = $("restore").disabled = p.running || guardProblem();
-  $("refresh").disabled = p.running;
-  $("guard-repair").disabled = $("guard-disable").disabled = p.running || !state.guard;
-  $("guard-toggle").disabled = p.running || !state.guard || !!state.guard.bootEnabled;
-  $("boot-toggle").disabled = p.running || !state.guard?.active || guardProblem();
-  $("import-form").querySelector(".primary").disabled = p.running;
+  renderControls();
   $("measurement").hidden = !p.id;
   $("best").hidden = true;
   $("choose-best").onclick = null;
@@ -316,6 +367,7 @@ function display(next, reset = false) {
     sort.value = "feed";
   }
   if (reset || !previous || !!previous.locations.length !== filled) importForm(!filled);
+  renderProfile();
   renderGuard();
   renderProbe();
   renderList();
@@ -323,7 +375,7 @@ function display(next, reset = false) {
 
 function ask(item) {
   if (busy || state.probe.running || guardProblem()) return;
-  pending = item ? { action: "apply", id: item.id } : { action: "restore" };
+  pending = { action: item ? "apply" : "restore", id: item?.id, revision: state.revision };
   const renewing = item && item.id === state.current && state.parametersChanged;
   $("question").textContent = renewing ? "Применить новые параметры?" : item ? "Сменить локацию?" : "Вернуть настройки из копии?";
   showExit($("target-exit"), item ? results.get(item.id) : null);
@@ -333,14 +385,20 @@ function ask(item) {
 }
 
 function askGuard(enabled, boot = false) {
-  if (busy || !state?.guard || state.probe.running) return;
+  if (busy || !guardAllowed(enabled, boot)) return;
+  const p = state.profile;
+  const target = policyReady() && (enabled || boot || !state.guard.error)
+    ? "Home " + p.address + "/" + p.prefix + " · " + p.bridge + "\n"
+      + p.policyName + " (" + p.policy + ") · 0x" + p.mark + "\nIPv4 " + p.table4 + " · IPv6 " + p.table6
+    : "Текущую привязку защиты подтвердить не удалось.";
+  $("guard-target").textContent = target + (boot ? "\nПровайдер · " + p.wan : "");
   guardChange = { revision: state.revision, enabled, boot };
   const verb = enabled ? (guardProblem() ? "Восстановить" : "Включить") : "Отключить";
   $("guard-question").textContent = verb + (boot ? " защиту при загрузке?" : " Kill Switch?");
   $("guard-accept").textContent = verb;
   const info = (boot ? "boot" : "guard") + (enabled ? "-enable-info" : "-disable-info");
   for (const id of ["guard-enable-info","guard-disable-info","boot-enable-info","boot-disable-info"]) $(id).hidden = info !== id;
-  guardDialog.setAttribute("aria-describedby", info);
+  guardDialog.setAttribute("aria-describedby", "guard-target " + info);
   $("guard-progress").textContent = boot ? "Проверяем политику и сохранение в KeeneticOS…" : "Проверяем правила IPv4 и IPv6…";
   guardDialog.showModal();
 }
@@ -349,15 +407,14 @@ function loading(action, value) {
   busy = value;
   const button = action === "login" ? $("login-form").querySelector(".primary")
     : action === "import" ? $("import-form").querySelector(".primary")
-    : action === "state" ? $("guard-retry")
     : action === "probe/stop" ? $("probe-stop") : $(action);
-  if (button) {
-    button.classList.toggle("busy", value);
-    if (button.tagName === "BUTTON") {
-      button.disabled = value || !!(state?.probe.running && ["import", "refresh", "restore"].includes(action))
-        || !!(action === "restore" && state && guardProblem());
-    }
+  const buttons = action === "state" ? [$("profile-refresh"), $("guard-retry")] : [button];
+  for (const control of buttons) {
+    if (!control) continue;
+    control.classList.toggle("busy", value);
+    if (control.tagName === "BUTTON") control.disabled = value;
   }
+  if (!value && state) renderControls();
   $("dashboard").setAttribute("aria-busy", String(value));
   $("login-form").setAttribute("aria-busy", String(value));
   if (action === "apply" || action === "restore") {
@@ -450,7 +507,7 @@ async function run(action, data, attempt = 0) {
     const uncertainWrite = ["guard", "boot", "apply", "restore"].includes(action)
       && (!error.status || error.status === 422 || error.status >= 500);
     const refresh = action !== "state" && (uncertainWrite || [409, 422, 423].includes(error.status));
-    if (state?.guard && (action === "state" || refresh)) display({ ...state, guard: null });
+    if (state?.guard && (action === "state" || refresh)) display({ ...state, guard: null, profile: null, homeError: "", emergencyOff: false });
     if (uncertainWrite) updates?.postMessage("changed");
     if (action === "state" && error.status === 423 && attempt < 3) {
       retryState(attempt);
@@ -501,31 +558,31 @@ $("login-form").onsubmit = event => {
 };
 $("logout").onclick = () => run("logout", {});
 $("dismiss").onclick = () => notice();
-$("change").onclick = () => { if (!busy) importForm($("import-form").hidden); };
+$("change").onclick = () => { if (!busy && !$("change").disabled) importForm($("import-form").hidden); };
 $("cancel-import").onclick = () => { if (!busy) importForm(false); };
 $("import-form").onsubmit = event => {
   event.preventDefault();
-  if (busy || state.probe.running) return;
+  if (busy || state.probe.running || !homeReady()) return;
   const value = source.value;
   source.value = "";
   run("import", { revision: state.revision, source: value });
 };
-$("refresh").onclick = () => run("refresh", { revision: state.revision });
+$("refresh").onclick = () => { if (!$("refresh").disabled) run("refresh", { revision: state.revision }); };
 $("renew").onclick = () => {
   const loc = state.locations.find(item => item.id === state.current);
   if (loc && state.parametersChanged) ask(loc);
 };
 $("restore").onclick = () => ask(null);
 $("guard-toggle").onclick = () => askGuard(!state.guard?.active);
-$("guard-retry").onclick = () => run("state");
+$("profile-refresh").onclick = $("guard-retry").onclick = () => run("state");
 $("boot-toggle").onclick = () => askGuard(!state.guard?.bootEnabled, true);
-$("guard-repair").onclick = () => askGuard(true, !!state.guard?.bootEnabled && !!state.guard?.bootError);
+$("guard-repair").onclick = () => askGuard(true, !!state.guard?.bootEnabled);
 $("guard-disable").onclick = () => askGuard(false, !!state.guard?.bootEnabled);
 $("guard-cancel").onclick = () => guardDialog.close();
 guardDialog.oncancel = event => { if (busy) event.preventDefault(); };
-guardDialog.onclose = () => { guardChange = null; };
+guardDialog.onclose = () => { guardChange = null; $("guard-target").textContent = ""; };
 $("guard-accept").onclick = () => {
-  if (guardChange && guardChange.revision === state?.revision) {
+  if (guardChange && guardChange.revision === state?.revision && guardAllowed(guardChange.enabled, guardChange.boot)) {
     const { boot, revision, enabled } = guardChange;
     run(boot ? "boot" : "guard", { revision, enabled, confirm: true });
   }
@@ -534,15 +591,16 @@ $("cancel").onclick = () => dialog.close();
 dialog.oncancel = event => { if (busy) event.preventDefault(); };
 dialog.onclose = () => { pending = null; showExit($("target-exit"), null); };
 $("accept").onclick = () => {
-  const { action, id } = pending;
-  run(action, { revision: state.revision, id });
+  if (!pending || pending.revision !== state?.revision || state.probe.running || guardProblem()) return;
+  const { action, revision, id } = pending;
+  run(action, { revision, id });
 };
 // Both actions occupy the same spot. A fast response can swap buttons
 // before a second click arrives.
 let nextProbeClick = 0;
 $("probe").onclick = $("probe-stop").onclick = event => {
   const now = performance.now();
-  if (busy || now < nextProbeClick || event.currentTarget.hidden) return;
+  if (busy || now < nextProbeClick || event.currentTarget.hidden || event.currentTarget.disabled) return;
   nextProbeClick = now + 450;
   run(state.probe.running ? "probe/stop" : "probe", { revision: state.revision });
 };

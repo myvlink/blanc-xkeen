@@ -92,6 +92,22 @@
           <button id="guard-disable" class="quiet">Отключить</button>
         </div>
       </div>
+      <section id="profile" aria-labelledby="profile-label">
+        <div class="profile-heading">
+          <h3 id="profile-label">Сеть роутера</h3>
+          <span id="profile-url" dir="ltr"></span>
+          <button id="profile-refresh" class="quiet"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Проверить статус</button>
+        </div>
+        <dl>
+          <div><dt>Home · мост</dt><dd id="profile-home"></dd></div>
+          <div><dt>Политика</dt><dd id="profile-policy"></dd></div>
+          <div><dt>Метка</dt><dd id="profile-mark"></dd></div>
+          <div><dt>Таблицы IPv4 / IPv6</dt><dd id="profile-tables"></dd></div>
+          <div><dt>Провайдер</dt><dd id="profile-wan"></dd></div>
+          <div><dt>Entware</dt><dd id="profile-arch"></dd></div>
+        </dl>
+        <p id="profile-error" role="status" hidden></p>
+      </section>
     </section>
 
     <div id="notice" class="notice" hidden>
@@ -178,22 +194,23 @@
   </dialog>
   <dialog id="guard-confirm" aria-labelledby="guard-question">
     <h2 id="guard-question"></h2>
+    <p id="guard-target" dir="ltr"></p>
     <div id="boot-enable-info" hidden>
-      <p>Панель сохранит запрет прямого выхода через PPPoE0 для политики Xkeen в KeeneticOS.</p>
+      <p>Панель запретит этой политике прямой выход через указанный канал провайдера и сохранит изменение в KeeneticOS.</p>
       <p class="hint">Без Entware устройства этой политики останутся без обычного доступа в интернет. Локальная сеть и панель будут доступны при работе соответствующих служб.</p>
       <p class="hint">После запуска сохранятся исключения XKeen. Разрешённые IP используют основной маршрут роутера. Остальные политики не изменятся.</p>
     </div>
     <div id="boot-disable-info" hidden>
-      <p>Панель вернёт политике Xkeen разрешение на PPPoE0 и сохранит его в KeeneticOS.</p>
+      <p>Панель снова разрешит этой политике выход через указанный канал провайдера и сохранит изменение в KeeneticOS.</p>
       <p class="hint">Основной Kill Switch останется включён. До запуска Entware или при неисправности накопителя устройства смогут выходить напрямую.</p>
     </div>
     <div id="guard-enable-info" hidden>
-      <p>Если XKeen остановится или перезапустится, роутер заблокирует прямой выход в интернет по IPv4 и IPv6 для устройств домашней политики Xkeen.</p>
+      <p>Если XKeen остановится или перезапустится, роутер заблокирует прямой выход в интернет по IPv4 и IPv6 для устройств этой политики в сети Home.</p>
       <p class="hint">Локальная сеть останется доступна. Прямые IP-исключения работают, пока загружены списки XKeen. Для доменных исключений нужен работающий Xray.</p>
       <p class="hint">Уже открытые прямые соединения могут сохраниться. Защита начинает работать после запуска Entware и не охватывает сам роутер и другие политики.</p>
     </div>
     <div id="guard-disable-info" hidden>
-      <p>При остановке или перезапуске XKeen устройства домашней политики Xkeen смогут выйти в интернет напрямую. Сайты могут увидеть ваш обычный IP-адрес.</p>
+      <p>Панель снимет свои правила Kill Switch. При остановке или перезапуске XKeen устройства могут выйти в интернет напрямую. Сайты могут увидеть ваш обычный IP-адрес.</p>
       <p class="hint">Локация VPN останется прежней.</p>
     </div>
     <div class="actions">

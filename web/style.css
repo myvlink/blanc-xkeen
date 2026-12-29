@@ -379,3 +379,37 @@ dialog .actions { justify-content: end; margin-top: 24px; }
   #boot-note { margin: 6px 0 2px; }
   #boot-label { font-size: .96rem; }
 }
+
+#profile {
+  margin-top: 10px;
+  padding: 0 0 9px 35px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.profile-heading { display: flex; align-items: center; gap: 12px; }
+#profile-label { font-size: .98rem; letter-spacing: -.02em; }
+#profile-url, #profile dt { color: var(--muted); font-size: .82rem; }
+#profile-refresh { margin-left: auto; padding: 0; color: var(--blue); font-size: .85rem; }
+#profile-refresh .icon { width: 16px; height: 16px; color: inherit; }
+#profile dl { display: grid; grid-template-columns: 1.3fr 1.2fr .65fr 1.2fr 1.2fr 1fr; gap: 8px 16px; margin: 0; }
+#profile dd { margin: 1px 0 0; font-size: .89rem; font-weight: 550; }
+#profile dd:empty::before { content: "—"; color: var(--muted); }
+#profile-error { margin-top: 8px; color: #985500; font-size: .89rem; }
+#guard-target { white-space: pre-line; overflow-wrap: anywhere; color: #284e7b; font-weight: 600; font-size: .93rem; }
+#probe:disabled, #change:disabled { opacity: .58; }
+#guard-problem .actions { flex-wrap: wrap; flex-shrink: 1; }
+@media (max-width: 970px) {
+  #profile dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 740px) {
+  #profile { margin-top: 12px; padding: 0 0 4px; }
+  .profile-heading { flex-wrap: wrap; gap: 0 10px; }
+  #profile dl { margin-top: 5px; }
+}
+@media (max-width: 590px) {
+  #profile dl { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 12px; margin-top: 11px; }
+  #profile-url { order: 1; width: 100%; }
+  #profile-refresh { font-size: .8rem; gap: 5px; }
+  #profile dd { font-size: .85rem; }
+}
