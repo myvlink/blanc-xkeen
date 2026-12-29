@@ -33,6 +33,8 @@ func TestXKeenSettings(t *testing.T) {
 		for _, tc := range []struct{ name, script, want string }{
 			{"absent", read, setting.fallback},
 			{"read", xkeenSettings + read, setting.want},
+			{"read after many comments", xkeenSettings + strings.Repeat("mode=auto # note\\\n", 8192) + read, setting.want},
+			{"local route after comment", xkeenSettings + "mode=auto # note\\\nip route add lo\\\ncal default dev lo table \"$table_id\"", setting.want},
 			{"longer identifier", xkeenSettings + "mode=auto \\\n  " + other + "\n", setting.want},
 			{"space before continuation", xkeenSettings + "mode=auto \\\n" + other, setting.want},
 		} {
@@ -49,6 +51,10 @@ func TestXKeenSettings(t *testing.T) {
 			{"physical after comment", xkeenSettings + "mode=auto # note\\\n" + key + "=Office # note\\\nother=1"},
 			{"joined", xkeenSettings + split},
 			{"joined declaration", xkeenSettings + "re\\\nad " + key[:2] + "\\\n" + key[2:]},
+			{"unset after comment", xkeenSettings + "mode=auto # note\\\nun\\\nset " + key[:2] + "\\\n" + key[2:]},
+			{"read after two comments", xkeenSettings + "mode=auto # note\\\nother=1 # note\\\nre\\\nad " + key[:2] + "\\\n" + key[2:]},
+			{"quoted hash after comment", xkeenSettings + "echo ok # note\\\nIFS='#' re\\\nad " + key[:2] + "\\\n" + key[2:]},
+			{"unset between comments", xkeenSettings + "mode=auto # note\\\nun\\\nset " + key[:2] + "\\\n" + key[2:] + " # end\\\nother=1"},
 			{"joined after comment", xkeenSettings + "mode=auto # note\\\n" + split},
 			{"longer identifier and overwrite", xkeenSettings + other + " # note\\\n" + split},
 			{"split longer identifier", xkeenSettings + "other_" + split},

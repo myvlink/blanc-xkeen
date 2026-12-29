@@ -310,20 +310,20 @@ func xkeenPolicyName(path string) (string, error) {
 
 // Disallow reassignment and commands that replace a setting, while
 // accepting ordinary reads and XKeen's inject_var table_mark "$table_mark".
-func proxyVariable(key string) *regexp.Regexp {
-	// Match declarations in command position and only literal variable
-	// names. In ip route add local ... table "$table_id", local is a
-	// route type and the argument is a read of the existing setting.
+func proxyVariable(key string) (*regexp.Regexp, *regexp.Regexp) {
+	// The normal check requires command position. The second check is
+	// for uncertain command boundaries. Both require a literal name:
+	// in ip route add local ... table "$table_id", the argument is a read.
 	const command = `(^|[;|&(){}!]|\b(if|then|elif|else|while|until|do|command|builtin)\b)[ \t]*`
 	const environment = `([A-Za-z_][A-Za-z0-9_]*=[^;|&]*[ \t]+)?`
-	const declaration = `(unset|read|local|typeset|declare)[ \t]+([^;|&]*[ \t]+)?`
+	declaration := `(unset|read|local|typeset|declare)[ \t]+([^;|&]*[ \t]+)?['"]?` + key + `['"]?([ \t;|&()<>]|$)`
 	assignment := `(^|[^[:alnum:]_])` + key + `[ \t]*[+:?]?=`
-	return regexp.MustCompile(assignment + "|" + command + environment + declaration + `['"]?` + key + `['"]?([ \t;|&()<>]|$)`)
+	return regexp.MustCompile(assignment + "|" + command + environment + declaration), regexp.MustCompile(declaration)
 }
 
 var (
-	tableIDVar   = proxyVariable("table_id")
-	tableMarkVar = proxyVariable("table_mark")
+	tableIDVar, tableIDDeclaration     = proxyVariable("table_id")
+	tableMarkVar, tableMarkDeclaration = proxyVariable("table_mark")
 )
 
 func proxySettings(path string) bool {
@@ -360,6 +360,7 @@ func literalSetting(script, key string, variable *regexp.Regexp, fallback string
 			initial = false
 			var logical strings.Builder
 			suffixes := 0
+			afterComment := -1
 			// A trailing backslash in a comment does not join the next
 			// line. Check each physical line as well as the joined form.
 			for {
@@ -379,6 +380,9 @@ func literalSetting(script, key string, variable *regexp.Regexp, fallback string
 						suffixes++
 					}
 				}
+				if afterComment < 0 && more && strings.Contains(part, "#") {
+					afterComment = logical.Len()
+				}
 				if !more {
 					break
 				}
@@ -389,6 +393,15 @@ func literalSetting(script, key string, variable *regexp.Regexp, fallback string
 			joined := logical.String()
 			if strings.Contains(joined, key) && (variable.MatchString(joined) || strings.Count(joined, assignment) > suffixes) {
 				return "", errPolicyName
+			}
+			// A comment can mask a command boundary. Scan once from the
+			// first possible boundary, since later hashes may be quoted.
+			if afterComment >= 0 {
+				tail := joined[afterComment:]
+				if strings.Contains(tail, key) && (key == "table_id" && tableIDDeclaration.MatchString(tail) ||
+					key == "table_mark" && tableMarkDeclaration.MatchString(tail)) {
+					return "", errPolicyName
+				}
 			}
 			continue
 		}
