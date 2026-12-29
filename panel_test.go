@@ -251,6 +251,9 @@ func TestPanelProbeShutdown(t *testing.T) {
 // Keep the preview completely offline, including subscription refreshes.
 func previewProbes(t *testing.T, app *panel) {
 	g := app.config.Guard.(*simulatedGuard)
+	g.profile.Address, g.profile.Prefix, g.profile.Bridge = "10.13.6.9", 23, "br3"
+	g.profile.URL = "https://" + g.profile.host()
+	app.home = g.profile
 	switch os.Getenv("BLANC_PREVIEW_GUARD") {
 	case "on":
 		g.status = GuardStatus{Enabled: true, Active: true}
@@ -592,6 +595,11 @@ func TestPanelPreviewGuard(t *testing.T) {
 			c := makePanel(t)
 			previewProbes(t, c.app)
 			s := c.login()
+			if p := s.Profile; p.Address != "10.13.6.9" || p.Prefix != 23 || p.Bridge != "br3" || p.Policy != "Policy7" ||
+				p.PolicyName != "Xkeen" || p.Mark != "1a2b" || p.Table4 != 4103 || p.Table6 != 7103 || p.WAN != "PPPoE2" ||
+				p.URL != "https://10.13.6.9:9443" || s.HomeError != "" {
+				t.Fatal("wrong demo binding", p)
+			}
 			if *s.Guard != tc.want || len(s.Locations) == 0 {
 				t.Fatal("preview did not simulate protection and the feed")
 			}

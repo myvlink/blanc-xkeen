@@ -544,6 +544,13 @@ func (g *Guard) restoreWithoutRCI(saved guardBinding, partial routerProfile) err
 
 func (g *Guard) Ensure() error          { return g.set(true, true, nil) }
 func (g *Guard) Set(enabled bool) error { return g.set(enabled, false, nil) }
+
+// Config validation must not rotate a mark or repair rules for a profile
+// that changed after confirmation. The ordinary startup Ensure stays unpinned.
+func (g *Guard) EnsureFor(expected routerProfile) error {
+	return g.set(true, true, &expected)
+}
+
 func (g *Guard) SetFor(enabled bool, expected routerProfile) error {
 	return g.set(enabled, false, &expected)
 }

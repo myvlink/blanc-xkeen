@@ -25,7 +25,10 @@ type subscription struct {
 }
 
 type dashboard struct {
-	Guard             GuardStatus `json:"guard"`
+	protectionSnapshot
+	HomeError         string      `json:"homeError,omitempty"`
+	EmergencyOff      bool        `json:"emergencyOff,omitempty"`
+	BootMismatch      bool        `json:"bootMismatch,omitempty"`
 	ParametersChanged bool        `json:"parametersChanged,omitempty"`
 	Probe             probeStatus `json:"probe"`
 	Active            []string    `json:"active"`
@@ -212,14 +215,29 @@ func endpoint(raw json.RawMessage) string {
 
 func (p *panel) view() dashboard {
 	live, err := p.config.Current()
+	guard, profile := p.config.Guard.Snapshot()
 	state := dashboard{
-		Guard: p.config.Guard.Status(),
-		Probe: p.probeSnapshot(), Locations: p.locations, Active: []string{}, Configured: err == nil,
+		protectionSnapshot: protectionSnapshot{Guard: guard, Profile: profile},
+		BootMismatch:       guard.BootError == errBootBinding.Error(),
+		Probe:              p.probeSnapshot(), Locations: p.locations, Active: []string{}, Configured: err == nil,
 		Refreshable: p.source != "", Backup: err == nil && p.config.HasBackup(),
 	}
-	// Bind an opaque revision to the live outbound, firewall state and every panel
-	// mutation. A tab opened before a restore cannot silently reapply its choice.
-	state.Revision = fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%t:%v:%s", p.generation, state.Backup, state.Guard, live)))
+	if profile.Error != "" {
+		state.HomeError = profile.Error
+		state.EmergencyOff = guard.Enabled && !guard.BootEnabled && profile.Error == errRCIUnavailable.Error()
+	} else if profile.Address == "" {
+		// Failure to acquire the guard lock can precede all discovery.
+		state.HomeError = guard.Error
+		if state.HomeError == "" {
+			state.HomeError = errHome.Error()
+		}
+	} else if profile.Address != p.home.Address || profile.Prefix != p.home.Prefix || profile.Bridge != p.home.Bridge {
+		state.HomeError = "Сеть Home изменилась. Проверьте адрес, маску и мост, затем перезапустите панель."
+	}
+	// Lengths and quoting must stay unambiguous even for absent fields.
+	// Include the exact network target as well as the firewall and outbound.
+	snapshot, _ := json.Marshal(state.protectionSnapshot)
+	state.Revision = fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%t:%s:%s", p.generation, state.Backup, snapshot, live)))
 	if current := endpoint(live); current != "" {
 		for _, loc := range p.locations {
 			if loc.Reason == "" && endpoint(loc.Outbound) == current {

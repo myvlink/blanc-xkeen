@@ -49,6 +49,7 @@ type probeJob struct {
 type panel struct {
 	host, origin, password string
 	lan                    netip.Prefix
+	home                   routerProfile
 	config                 *ConfigManager
 	fetch                  func(context.Context, string) ([]Location, error)
 	measure                func(context.Context, []Location, func(ProbeResult)) error
@@ -84,7 +85,7 @@ func newPanel(config *ConfigManager, profile routerProfile) (*panel, error) {
 	}
 	app := &panel{
 		host: host, origin: "https://" + host, password: password,
-		lan:    lan,
+		lan: lan, home: profile,
 		config: config, fetch: fetchFeed, measure: runProbes,
 		sessions: make(map[string]time.Time), failed: make(map[netip.Addr]failures),
 		generation: randomToken(), locations: []Location{},
@@ -166,13 +167,29 @@ func readCommand(w http.ResponseWriter, r *http.Request) *command {
 		limit = maxFeedBytes + (128 << 10)
 	}
 	body := http.MaxBytesReader(w, r.Body, limit)
-	decoder := json.NewDecoder(body)
-	decoder.DisallowUnknownFields()
 	var cmd *command
-	err := decoder.Decode(&cmd)
-	if err == nil && cmd != nil {
-		if err = decoder.Decode(new(any)); err == io.EOF && len(cmd.Source) <= maxFeedBytes {
-			return cmd
+	var err error
+	if r.URL.Path == "/api/guard" || r.URL.Path == "/api/boot" {
+		// Only a decision and its opaque revision travel from the client.
+		// Reject duplicate keys, including a second enabled or confirm.
+		var raw []byte
+		raw, err = io.ReadAll(body)
+		if err == nil {
+			fields := configFields(raw)
+			if len(fields) == 3 && fields["revision"].name == "revision" &&
+				fields["enabled"].name == "enabled" && fields["confirm"].name == "confirm" &&
+				json.Unmarshal(raw, &cmd) == nil {
+				return cmd
+			}
+		}
+	} else {
+		decoder := json.NewDecoder(body)
+		decoder.DisallowUnknownFields()
+		err = decoder.Decode(&cmd)
+		if err == nil && cmd != nil {
+			if err = decoder.Decode(new(any)); err == io.EOF && len(cmd.Source) <= maxFeedBytes {
+				return cmd
+			}
 		}
 	}
 	var large *http.MaxBytesError
@@ -366,6 +383,36 @@ func (j *probeJob) stop() {
 	}
 }
 
+func (view dashboard) targetError(boot bool) error {
+	profile := view.Profile
+	if profile.PolicyError != "" || !profile.guardBinding().valid() {
+		return errPolicyBinding
+	}
+	if boot && view.BootMismatch {
+		return errBootBinding
+	}
+	if boot && (profile.WANError != "" || !providerID.MatchString(profile.WAN) || len(profile.WAN) > 64) {
+		return errWANBinding
+	}
+	return nil
+}
+
+// Never forward command output, filenames or arbitrary runtime errors.
+func (view dashboard) changeFailure(err, fallback error) (dashboard, int, error) {
+	switch err {
+	case errGuardChanged:
+		return view, 409, err
+	case errGuardState, errGuardDamaged, errGuardBusy, errGuardRCI, errGuardBinding,
+		errGuardSets, errGuardOrphan, errGuardConflict, errGuardRules, errBootFirst,
+		errBootConfig, errBootDirty, errBootState, errBootSave, errBootRoute, errBootDirect,
+		errBootLocal, errBootNeedsGuard, errBootBinding, errBootTPROXY, errProxyMark,
+		errRCIUnavailable, errRCIInvalid, errHome, errHomeBridge, errHomeOverlap,
+		errPolicyName, errPolicyBinding, errWANBinding, errWANDefault:
+		return view, 422, err
+	}
+	return view, 422, fallback
+}
+
 func (p *panel) handle(ctx context.Context, action string, cmd *command) (dashboard, int, error) {
 	view := p.view()
 	if action == "state" || action == "login" {
@@ -382,21 +429,33 @@ func (p *panel) handle(ctx context.Context, action string, cmd *command) (dashbo
 	if view.Probe.Running {
 		return view, 423, errors.New("Идёт проверка локаций. Остановите её или дождитесь завершения.")
 	}
+	// A changed listener binding is read-only. With RCI offline, an explicit
+	// removal of the saved ordinary filters remains possible. Guard verifies
+	// ownership of both families and never disables a native restriction here.
+	offlineRemoval := view.EmergencyOff && action == "guard" && cmd.Enabled != nil && !*cmd.Enabled
+	if view.HomeError != "" && !offlineRemoval {
+		return view, 422, errors.New(view.HomeError)
+	}
 	switch action {
 	case "boot":
 		if cmd.Enabled == nil || !cmd.Confirm {
 			return view, 400, errors.New("Подтвердите изменение политики KeeneticOS.")
 		}
+		if !view.Guard.Enabled || !view.Guard.BootEnabled && (!view.Guard.Active || view.Guard.Error != "") {
+			return view, 422, errBootNeedsGuard
+		}
+		if err := view.targetError(true); err != nil {
+			return view, 422, err
+		}
 		p.generation = randomToken()
-		if err := p.config.Guard.SetBoot(*cmd.Enabled); err != nil {
-			switch err {
-			case errBootConfig, errBootDirty, errBootState, errBootSave, errBootRoute, errBootDirect, errBootLocal, errBootNeedsGuard:
-				return view, 422, err
-			}
-			return view, 422, errBootState
+		if err := p.config.Guard.SetBootFor(*cmd.Enabled, view.Profile); err != nil {
+			return view.changeFailure(err, errBootState)
 		}
 		updated := p.view()
-		if updated.Guard.BootEnabled != *cmd.Enabled || updated.Guard.BootActive != *cmd.Enabled || updated.Guard.BootError != "" || updated.Guard.Error != "" {
+		if updated.Profile != view.Profile {
+			return updated, 409, errGuardChanged
+		}
+		if !updated.Guard.Active || !updated.Guard.Enabled || updated.Guard.BootEnabled != *cmd.Enabled || updated.Guard.BootActive != *cmd.Enabled || updated.Guard.BootError != "" || updated.Guard.Error != "" {
 			return updated, 422, errBootState
 		}
 		return updated, 200, nil
@@ -407,21 +466,22 @@ func (p *panel) handle(ctx context.Context, action string, cmd *command) (dashbo
 		if cmd.Enabled == nil || !cmd.Confirm {
 			return view, 400, errors.New("Подтвердите изменение Kill Switch.")
 		}
+		if *cmd.Enabled {
+			if err := view.targetError(view.Guard.BootEnabled); err != nil {
+				return view, 422, err
+			}
+		}
 		// A failed operation can leave a saved intent or one family changed.
 		// Invalidate old confirmations even when the request must be retried.
 		p.generation = randomToken()
-		if err := p.config.Guard.Set(*cmd.Enabled); err != nil {
-			// Before the first successful install the dashboard can still be
-			// cleanly off. Explain the failure without echoing system output.
-			switch err {
-			case errGuardState, errGuardDamaged, errGuardBusy, errGuardRCI, errGuardPolicy,
-				errGuardSets, errGuardOrphan, errGuardConflict, errGuardRules:
-				return view, 422, err
-			}
-			return view, 422, errors.New("Не удалось изменить Kill Switch. Проверьте состояние защиты.")
+		if err := p.config.Guard.SetFor(*cmd.Enabled, view.Profile); err != nil {
+			return view.changeFailure(err, errors.New("Не удалось изменить Kill Switch. Проверьте состояние защиты."))
 		}
 		updated := p.view()
-		if updated.Guard.Error != "" || updated.Guard.Active != *cmd.Enabled || updated.Guard.Enabled != *cmd.Enabled {
+		if updated.Profile != view.Profile {
+			return updated, 409, errGuardChanged
+		}
+		if updated.Guard.Error != "" || updated.Guard.BootError != "" || updated.Guard.Active != *cmd.Enabled || updated.Guard.Enabled != *cmd.Enabled {
 			return updated, 422, errors.New("Не удалось подтвердить новое состояние Kill Switch.")
 		}
 		return updated, 200, nil
@@ -467,7 +527,7 @@ func (p *panel) handle(ctx context.Context, action string, cmd *command) (dashbo
 		} else if !view.Backup {
 			return view, 400, errors.New("Для этой конфигурации нет резервной копии.")
 		}
-		config, err := p.config.forChange(view.Guard)
+		config, err := p.config.forChange(view.protectionSnapshot)
 		if err != nil {
 			return view, 422, err
 		}

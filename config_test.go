@@ -43,15 +43,16 @@ func checkConfigFile(t *testing.T, path, want string) {
 // All test configurations, including the browser preview, use in-memory
 // protection and staged files. Never run firewall tools or query a router.
 type simulatedGuard struct {
-	status GuardStatus
-	reads  int
-	ensure func() error
-	set    func(bool) error
+	profile routerProfile
+	status  GuardStatus
+	reads   int
+	ensure  func() error
+	set     func(bool) error
 }
 
-func (g *simulatedGuard) Status() GuardStatus {
+func (g *simulatedGuard) Snapshot() (GuardStatus, routerProfile) {
 	g.reads++
-	return g.status
+	return g.status, g.profile
 }
 func (g *simulatedGuard) Ensure() error {
 	if g.ensure != nil {
@@ -59,7 +60,16 @@ func (g *simulatedGuard) Ensure() error {
 	}
 	return nil
 }
-func (g *simulatedGuard) SetBoot(enabled bool) error {
+func (g *simulatedGuard) EnsureFor(expected routerProfile) error {
+	if expected != g.profile {
+		return errGuardChanged
+	}
+	return g.Ensure()
+}
+func (g *simulatedGuard) SetBootFor(enabled bool, expected routerProfile) error {
+	if expected != g.profile {
+		return errGuardChanged
+	}
 	if !g.status.Enabled || !g.status.Active {
 		return errBootNeedsGuard
 	}
@@ -68,7 +78,10 @@ func (g *simulatedGuard) SetBoot(enabled bool) error {
 	g.status.BootError = ""
 	return nil
 }
-func (g *simulatedGuard) Set(enabled bool) error {
+func (g *simulatedGuard) SetFor(enabled bool, expected routerProfile) error {
+	if expected != g.profile {
+		return errGuardChanged
+	}
 	if g.status.BootEnabled && !enabled {
 		return errBootFirst
 	}
@@ -81,9 +94,12 @@ func (g *simulatedGuard) Set(enabled bool) error {
 
 func configFixture(t *testing.T) (*ConfigManager, string) {
 	t.Helper()
+	profile := testLAN()
+	profile.Arch, profile.Policy, profile.PolicyName = "aarch64-3.10", "Policy7", "Xkeen"
+	profile.Mark, profile.Table4, profile.Table6, profile.WAN = "1a2b", 4103, 7103, "PPPoE2"
 	m := &ConfigManager{
 		Dir: t.TempDir(), StateDir: t.TempDir(),
-		Guard:   &simulatedGuard{},
+		Guard:   &simulatedGuard{profile: profile},
 		Test:    func(string) error { return nil },
 		Restart: func() error { return nil },
 	}

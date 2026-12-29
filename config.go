@@ -19,14 +19,20 @@ import (
 const outboundFile = "04_outbounds.json"
 
 type protection interface {
-	Status() GuardStatus
-	Set(bool) error
-	SetBoot(bool) error
+	Snapshot() (GuardStatus, routerProfile)
+	SetFor(bool, routerProfile) error
+	SetBootFor(bool, routerProfile) error
 	Ensure() error
+	EnsureFor(routerProfile) error
+}
+
+type protectionSnapshot struct {
+	Guard   GuardStatus   `json:"guard"`
+	Profile routerProfile `json:"profile"`
 }
 
 type ConfigManager struct {
-	guardRequired bool
+	expected      *protectionSnapshot
 	Guard         protection
 	Dir, StateDir string
 	Test          func(dir string) error
@@ -280,23 +286,33 @@ var errGuardUnsafe = errors.New("Защита Kill Switch не подтверж�
 
 // Pin the intent seen by this request without changing the shared manager.
 // Ensure is intentionally a no-op if the marker disappears during validation.
-func (m ConfigManager) forChange(st GuardStatus) (*ConfigManager, error) {
-	if st.Error != "" || st.BootError != "" || st.BootEnabled != st.BootActive || st.Enabled != st.Active || m.Guard.Ensure() != nil {
+func (m ConfigManager) forChange(expected protectionSnapshot) (*ConfigManager, error) {
+	st := expected.Guard
+	m.expected = &expected
+	if st.Error != "" || st.BootError != "" || st.BootEnabled != st.BootActive || st.Enabled != st.Active || !m.ensureExpected() {
 		return nil, errGuardUnsafe
 	}
-	m.guardRequired = st.Enabled
 	return &m, nil
 }
 
+func (m *ConfigManager) ensureExpected() bool {
+	if m.expected == nil {
+		return m.Guard.Ensure() == nil
+	}
+	return !m.expected.Guard.Enabled || m.Guard.EnsureFor(m.expected.Profile) == nil
+}
+
 func (m *ConfigManager) guardReady() bool {
-	if m.Guard.Ensure() != nil {
+	if !m.ensureExpected() {
 		return false
 	}
-	if !m.guardRequired {
+	if m.expected == nil {
 		return true
 	}
-	st := m.Guard.Status()
-	return st.Enabled && st.Active && st.Error == "" && st.BootError == "" && st.BootActive == st.BootEnabled
+	// Xray validation and restart can outlast a change to the router.
+	// Even an inactive guard must not allow a different Home or policy.
+	st, profile := m.Guard.Snapshot()
+	return st == m.expected.Guard && profile == m.expected.Profile
 }
 
 // Distinguish a working Xray from a guard failure. A failed post-check

@@ -58,14 +58,14 @@ func (c *webClient) request(route string, body any) *http.Request {
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	r := httptest.NewRequest(method, panelOrigin+route, bytes.NewReader(b))
-	r.RemoteAddr = "192.168.1.22:50001"
+	r := httptest.NewRequest(method, c.app.origin+route, bytes.NewReader(b))
+	r.RemoteAddr = c.app.lan.Addr().Next().Next().String() + ":50001"
 	if c.cookie != nil {
 		r.AddCookie(c.cookie)
 	}
 	if body != nil {
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Origin", panelOrigin)
+		r.Header.Set("Origin", c.app.origin)
 	}
 	return r
 }
@@ -89,6 +89,9 @@ func (c *webClient) send(r *http.Request, status int) *httptest.ResponseRecorder
 }
 
 type clientState struct {
+	Profile                         routerProfile
+	HomeError                       string
+	EmergencyOff, BootMismatch      bool
 	Guard                           *GuardStatus
 	ParametersChanged               bool
 	Probe                           clientProbe
