@@ -148,14 +148,14 @@ function providerReady() {
 function guardProblem() {
   const g = state.guard;
   return !homeReady() || !!g.error || g.enabled !== g.active || !!g.bootError || !!g.bootActive !== !!g.bootEnabled
-    || (g.enabled && !policyReady()) || (!!g.bootEnabled && !providerReady());
+    || (g.enabled && !policyReady()) || (!!g.bootEnabled && (!providerReady() || state.bootMismatch !== false));
 }
 
 function guardAllowed(enabled, boot = false) {
   const g = state?.guard;
   if (!g || state.probe.running) return false;
   if (boot) {
-    return providerReady() && !state.bootMismatch && g.enabled && (!!g.bootEnabled || (enabled && g.active && !guardProblem()));
+    return providerReady() && state.bootMismatch === false && g.enabled && (!!g.bootEnabled || (enabled && g.active && !guardProblem()));
   }
   if (g.bootEnabled) return false;
   return enabled ? policyReady() : homeReady() || !!state.emergencyOff;
@@ -179,13 +179,16 @@ function renderGuard() {
   const problem = guardProblem();
   const native = !!g?.bootEnabled;
   const active = !!g?.active && policyReady();
-  const verified = active && !!g.bootActive && providerReady();
+  const verified = active && !!g.bootActive && providerReady() && state.bootMismatch === false;
   const bootProblem = !!g?.bootError || native !== verified;
   $("boot-row").dataset.state = !g || bootProblem ? "error" : verified ? "on" : "off";
   $("boot-state").textContent = !g || bootProblem ? "Не подтверждена" : verified ? "Включена · KeeneticOS" : "Выключена";
   $("boot-toggle").setAttribute("aria-checked", String(verified));
   $("boot-toggle").hidden = !g || bootProblem;
-  $("boot-note").textContent = !g ? "" : bootProblem ? g.bootError || "Проверьте настройки политики."
+  $("boot-note").textContent = !g ? ""
+    : native && state.bootMismatch !== false ? "Не удалось подтвердить привязку защиты при загрузке. Проверьте политику и провайдера."
+    : bootProblem ? g.bootError || "Проверьте настройки политики."
+    : state.bootMismatch ? "Выход через провайдера уже запрещён в политике. Панель не управляет этим ограничением."
     : !providerReady() ? "Для защиты при загрузке нужно подтвердить политику и канал провайдера."
     : verified ? "Доступ через провайдера ограничен до запуска Entware. Чтобы выключить Kill Switch, сначала отключите защиту при загрузке."
     : g.active ? "Ограничивает выход в интернет до запуска Entware и при отказе накопителя."

@@ -28,7 +28,7 @@ type dashboard struct {
 	protectionSnapshot
 	HomeError         string      `json:"homeError,omitempty"`
 	EmergencyOff      bool        `json:"emergencyOff,omitempty"`
-	BootMismatch      bool        `json:"bootMismatch,omitempty"`
+	BootMismatch      bool        `json:"bootMismatch"`
 	ParametersChanged bool        `json:"parametersChanged,omitempty"`
 	Probe             probeStatus `json:"probe"`
 	Active            []string    `json:"active"`
@@ -218,7 +218,7 @@ func (p *panel) view() dashboard {
 	guard, profile := p.config.Guard.Snapshot()
 	state := dashboard{
 		protectionSnapshot: protectionSnapshot{Guard: guard, Profile: profile},
-		BootMismatch:       guard.BootError == errBootBinding.Error(),
+		BootMismatch:       guard.bootMismatch,
 		Probe:              p.probeSnapshot(), Locations: p.locations, Active: []string{}, Configured: err == nil,
 		Refreshable: p.source != "", Backup: err == nil && p.config.HasBackup(),
 	}
@@ -237,7 +237,7 @@ func (p *panel) view() dashboard {
 	// Lengths and quoting must stay unambiguous even for absent fields.
 	// Include the exact network target as well as the firewall and outbound.
 	snapshot, _ := json.Marshal(state.protectionSnapshot)
-	state.Revision = fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%t:%s:%s", p.generation, state.Backup, snapshot, live)))
+	state.Revision = fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%t:%t:%s:%s", p.generation, state.Backup, state.BootMismatch, snapshot, live)))
 	if current := endpoint(live); current != "" {
 		for _, loc := range p.locations {
 			if loc.Reason == "" && endpoint(loc.Outbound) == current {

@@ -43,6 +43,9 @@ func TestPanelProfileAuthenticatedSnapshot(t *testing.T) {
 		t.Fatalf("expected one dashboard snapshot and no polling: %q", d.reads)
 	}
 	w := c.send(c.request("/api/state", nil), 200)
+	if !strings.Contains(w.Body.String(), `"bootMismatch":false`) {
+		t.Fatal("the client requires an explicit decision before offering boot activation")
+	}
 	for _, secret := range []string{"secret-", "203.0.113.2", "192.168.80.1", "PPPoE2", "Policy4", "permit global", "running-config"} {
 		if strings.Contains(w.Body.String(), secret) {
 			t.Fatalf("private router data in dashboard: %s", secret)
@@ -278,5 +281,107 @@ func TestPanelProfileUnavailableSnapshotIsNotAHomeDiagnosis(t *testing.T) {
 		t.Fatalf("missing guard snapshot misreported as a detected network issue: %+v", s)
 	}
 	c.send(c.request("/api/guard", s.guard(true)), 422)
+	d.noWrites()
+}
+
+func TestPanelProfileBootOwnerIndependentOfFilterHealth(t *testing.T) {
+	for _, scenario := range []string{"WAN", "policy and WAN", "corrupt boot", "corrupt guard", "wrong guard", "missing guard", "matching repair", "matching disable"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, d := devicePanel(t)
+			s := c.login()
+			s = c.state("guard", s.guard(true))
+			s = c.state("boot", s.guard(true))
+			if !s.Guard.BootActive || s.BootMismatch {
+				t.Fatal("bad initial binding")
+			}
+			if scenario != "missing guard" {
+				d.filter[1] = guardBase + guardEstablished
+			}
+			switch scenario {
+			case "WAN":
+				changeProvider(d)
+			case "policy and WAN":
+				changeProvider(d)
+				d.policies = strings.ReplaceAll(d.policies, "Policy7", "Policy8")
+				d.running = strings.ReplaceAll(d.running, "Policy7", "Policy8")
+				d.startup = strings.ReplaceAll(d.startup, "Policy7", "Policy8")
+			case "corrupt boot":
+				writeConfigFile(t, d.g.bootPath(), "invalid\n")
+			case "corrupt guard":
+				writeConfigFile(t, d.g.path(), "invalid\n")
+			case "wrong guard":
+				writeConfigFile(t, d.g.path(), strings.ReplaceAll(d.marker("guard.enabled"), "Policy7", "Policy8"))
+			case "missing guard":
+				if err := os.Remove(d.g.path()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.writes, d.reads = nil, nil
+			s = c.state("state", nil)
+			if strings.Join(d.reads, ",") != "interface,ip,policy,ndmc" {
+				t.Fatal("extra network read", d.reads)
+			}
+			d.noWrites()
+			if !s.Guard.BootEnabled || s.Guard.BootActive {
+				t.Fatalf("unverified boot status: %+v", *s.Guard)
+			}
+			if strings.HasPrefix(scenario, "matching") {
+				repair := scenario == "matching repair"
+				if s.BootMismatch {
+					t.Fatal("known binding hidden")
+				}
+				after := c.state("boot", s.guard(repair))
+				if !after.Guard.Active || after.Guard.BootActive != repair || after.Guard.BootEnabled != repair {
+					t.Fatalf("could not recover the saved target: %+v", *after.Guard)
+				}
+				return
+			}
+			if !s.BootMismatch {
+				t.Fatalf("unverified owner presented for confirmation: %+v", *s.Guard)
+			}
+			for _, enabled := range []bool{true, false} {
+				c.send(c.request("/api/boot", s.guard(enabled)), 422)
+			}
+			d.noWrites()
+		})
+	}
+}
+
+func TestPanelProfileBootOwnerInRevision(t *testing.T) {
+	c, d := devicePanel(t)
+	s := c.login()
+	s = c.state("guard", s.guard(true))
+	c.state("boot", s.guard(true))
+	d.filter[1] = guardBase + guardEstablished
+	broken := c.state("state", nil)
+	d.writes = nil
+	saved := d.marker("boot.enabled")
+	writeConfigFile(t, d.g.bootPath(), strings.Replace(saved, d.wan, "Ethernet1.35", 1))
+	swapped := c.state("state", nil)
+	if broken.Revision == swapped.Revision || !swapped.BootMismatch || broken.BootMismatch {
+		t.Fatalf("changed owner did not invalidate consent despite unchanged profile and status: %+v", *swapped.Guard)
+	}
+	c.send(c.request("/api/boot", broken.guard(true)), 409)
+	writeConfigFile(t, d.g.bootPath(), saved)
+	c.send(c.request("/api/boot", swapped.guard(true)), 409)
+	d.noWrites()
+}
+
+func TestPanelProfileBootOwnerUnmarkedDeniedProvider(t *testing.T) {
+	c, d := devicePanel(t)
+	s := c.login()
+	s = c.state("guard", s.guard(true))
+	d.running, d.startup = fixtureRunning, fixtureRunning
+	d.writes, d.reads = nil, nil
+	unmanaged := c.state("state", nil)
+	if unmanaged.Guard.BootEnabled || unmanaged.Guard.BootActive || !unmanaged.BootMismatch ||
+		unmanaged.Revision == s.Revision || !unmanaged.Guard.Active {
+		t.Fatalf("unowned denial presented for activation: %+v", *unmanaged.Guard)
+	}
+	if strings.Join(d.reads, ",") != "interface,ip,policy,ndmc" {
+		t.Fatal("extra network read", d.reads)
+	}
+	c.send(c.request("/api/boot", s.guard(true)), 409)
+	c.send(c.request("/api/boot", unmanaged.guard(true)), 422)
 	d.noWrites()
 }

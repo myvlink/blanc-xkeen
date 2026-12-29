@@ -147,12 +147,13 @@ func (v guardView) restore(f guardFamily, mark string) string {
 }
 
 type GuardStatus struct {
-	BootEnabled bool   `json:"bootEnabled,omitempty"`
-	BootActive  bool   `json:"bootActive,omitempty"`
-	BootError   string `json:"bootError,omitempty"`
-	Enabled     bool   `json:"enabled"`
-	Active      bool   `json:"active"`
-	Error       string `json:"error,omitempty"`
+	bootMismatch bool   // Computed with both markers under lock, independent of runtime errors.
+	BootEnabled  bool   `json:"bootEnabled,omitempty"`
+	BootActive   bool   `json:"bootActive,omitempty"`
+	BootError    string `json:"bootError,omitempty"`
+	Enabled      bool   `json:"enabled"`
+	Active       bool   `json:"active"`
+	Error        string `json:"error,omitempty"`
 }
 
 type Guard struct {
@@ -334,7 +335,16 @@ func (g *Guard) status(profile bool) (st GuardStatus, p routerProfile) {
 			p, lines, lookup = g.discovery().profile(context.Background(), profile || boot)
 		}
 		if boot {
+			// Repair can restore missing rules only for the exact owner that
+			// setBoot will accept, including the saved regular guard.
+			st.bootMismatch = !enabled || err != nil || bootErr != nil || lookup != nil ||
+				!saved.matches(p, true) || !owner.matches(p)
 			defer func() { g.bootStatus(&st, owner, bootErr, p, lines) }()
+		} else if profile && lookup == nil {
+			// The live policy can already deny this channel independently of
+			// the panel. Never offer to adopt an unowned restriction.
+			permission, e := findPolicyPermission(lines, p.Policy, p.PolicyName)
+			st.bootMismatch = e != nil || permission.locked
 		}
 		if err != nil {
 			return err

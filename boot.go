@@ -596,9 +596,9 @@ func (g *Guard) bootRuntime(saved guardBinding, mark string, repair bool, check 
 func (g *Guard) bootStatus(st *GuardStatus, owner bootBinding, err error, p routerProfile, running []string) {
 	if err == nil {
 		switch {
-		case !st.Active:
+		case !st.Enabled || !st.Active:
 			err = errBootNeedsGuard
-		case !owner.matches(p):
+		case st.bootMismatch:
 			err = errBootBinding
 		case owner.Pending != "" || !g.bootLocked(p, running):
 			err = errBootSave

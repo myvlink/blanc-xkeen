@@ -49,7 +49,7 @@ async function panel(...replies) {
     if (!reply) throw new TypeError("offline");
     if (typeof reply === "number") return { ok: false, status: reply, json: () => ({ error: "Ошибка" }) };
     return { ok: true, status: 200, json: () => ({
-      profile: detected, guard: reply, revision: String(requests.length), configured: true, backup: true,
+      profile: detected, guard: reply, bootMismatch: false, revision: String(requests.length), configured: true, backup: true,
       active: [], probe: { results: [] }, locations: [{ id: "1", name: "Berlin" }],
       ...(reply.guard ? reply : {}),
     }) };
@@ -268,4 +268,31 @@ test("running probe locks both layers and catalog changes, stop remains availabl
     assert.ok(el[id].disabled, id);
   }
   assert.ok(!el["probe-stop"].hidden && !el["probe-stop"].disabled);
+});
+
+test("boot repair requires explicit ownership even when an inactive filter masks drift", async () => {
+  const profile = { ...detected, policy: "Policy8", wan: "Ethernet1.35" };
+  const guard = { enabled: true, active: false, error: "Ошибка правил", bootEnabled: true, bootError: "Проверьте правила" };
+  for (const bootMismatch of [true, undefined]) {
+    const { el, requests } = await panel({ guard, profile, bootMismatch });
+    for (const key of ["guard-disable", "guard-repair"]) {
+      el[key].onclick();
+      el["guard-accept"].onclick();
+      assert.ok(el[key].disabled && !el["guard-confirm"].open, key);
+    }
+    assert.deepEqual(requests, ["GET /api/state"]);
+  }
+  const { el, posts } = await panel({ guard, profile, bootMismatch: false }, on);
+  el["guard-repair"].onclick();
+  assert.ok(el["guard-confirm"].open);
+  assert.ok(el["guard-target"].textContent.includes("Ethernet1.35"));
+  el["guard-accept"].onclick();
+  await settle();
+  assert.deepEqual(posts, [{ revision: "1", enabled: true, confirm: true }]);
+});
+
+test("an unowned WAN denial is explained separately from the regular guard", async () => {
+  const { el } = await panel({ guard: on, bootMismatch: true });
+  assert.ok(el["boot-toggle"].disabled && !el["guard-toggle"].disabled);
+  assert.ok(el["boot-note"].textContent.includes("уже запрещён"));
 });
