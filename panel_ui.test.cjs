@@ -12,7 +12,12 @@ class Element {
     this.tagName = tag.toUpperCase();
     this.value = "";
     this.dataset = {};
-    this.classList = { toggle() {}, add() {} };
+    const classes = new Set();
+    this.classList = {
+      toggle(name, active) { if (active) classes.add(name); else classes.delete(name); },
+      add(name) { classes.add(name); },
+      contains(name) { return classes.has(name); },
+    };
   }
   set innerHTML(_) { throw new Error("untrusted HTML"); }
   getAttribute(key) { return this[key] ?? null; }
@@ -51,7 +56,7 @@ async function panel(...replies) {
   el.row.content = { firstElementChild: { cloneNode: () => new Element("button") } };
   const document = {
     getElementById: id => el[id], createDocumentFragment: () => new Element(),
-    addEventListener() {}, querySelectorAll: () => [],
+    addEventListener(name, handler) { this[name] = handler; }, querySelectorAll: () => [],
   };
   const requests = [], posts = [], pages = [], notices = [];
   const channel = { postMessage(value) { notices.push(value); } };
@@ -95,7 +100,7 @@ async function panel(...replies) {
   const navigator = {};
   vm.runInNewContext(script, { window, document, navigator, BroadcastChannel, fetch, AbortController, setTimeout, clearTimeout, Date: Clock });
   await settle();
-  return { el, requests, posts, channel, notices, navigator, window, pages, tick, timers };
+  return { el, requests, posts, channel, notices, navigator, window, document, pages, tick, timers };
 }
 
 const fresh = { failure: 401, setupRequired: true, error: "Создайте пароль панели." };
@@ -235,6 +240,40 @@ test("owner change cancellation, Escape and logout clear every field and never s
     submit(el["password-form"]);
   }
   assert.deepEqual(requests, ["GET /api/state", "POST /api/logout"]);
+});
+
+test("owner background refresh pauses only Save and never replays an attempted change", async () => {
+  for (const cancel of [false, true]) {
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const { el, channel, document, requests, posts } = await panel(on, pending, 204);
+    openChange(el);
+    if (cancel) document.visibilitychange();
+    else channel.onmessage({ data: "changed" });
+    await settle();
+    const save = el["password-submit"];
+    assert.equal(save.disabled, true);
+    assert.ok(save.classList.contains("busy"));
+    assert.ok(!el["password-cancel"].disabled && !el["new-password"].readOnly);
+    assert.equal(el["new-password"].value, chosen);
+    submit(el["password-form"]);
+    if (cancel) {
+      el["password-cancel"].onclick();
+      assertChangeClosed(el);
+    }
+    finish(on);
+    await settle();
+    assert.equal(save.disabled, false);
+    assert.ok(!save.classList.contains("busy"));
+    assert.deepEqual(requests, ["GET /api/state", "GET /api/state"]);
+    if (cancel) openChange(el);
+    submit(el["password-form"]);
+    assert.ok(save.disabled && el["password-cancel"].disabled);
+    await settle();
+    assertChangeClosed(el);
+    assert.deepEqual(posts, [{ currentPassword: code, newPassword: chosen, confirmPassword: chosen }]);
+    assert.equal(requests[2], "POST /api/password");
+  }
 });
 
 test("owner change checks confirmation and previous password, works without a WAN", async () => {

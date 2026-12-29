@@ -581,7 +581,7 @@ function loading(action, value) {
     : action === "import" ? $("import-form").querySelector(".primary")
     : action === "update/check" ? $("update-check") : action === "update/install" ? $("update-install")
     : action === "probe/stop" ? $("probe-stop") : $(action);
-  const buttons = action === "state" ? [$("profile-refresh"), $("guard-retry")] : [button];
+  const buttons = action === "state" ? [$("profile-refresh"), $("guard-retry"), $("password-submit")] : [button];
   for (const control of buttons) {
     if (!control) continue;
     control.classList.toggle("busy", value);
