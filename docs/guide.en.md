@@ -135,9 +135,11 @@ An example with **synthetic** values follows. Your actual numbers and interface 
 
 The detector matches one private, non-global `Home` bridge to a local Linux address and mask. The subnet must fit within an RFC 1918 range. Overlapping segments and ambiguous addresses cause an error. If the LAN is still starting, the service retries. If the address, prefix or bridge changes after startup, the open panel blocks changes. After an intentional Home change, wait for any operation to finish, run `/opt/etc/init.d/S96blanc-xkeen restart`, run `detect` again and open the displayed address. A new IP requires [certificate verification](#first-login).
 
+On a first manual IPK install, the service creates a private state directory while it waits for Home. It creates the password and certificate once it can bind to the Home address.
+
 The detector reads a simple literal `name_policy` setting at the start of `S05xkeen` without executing the script. If no setting is present, the default name is `Xkeen`. A calculated name or ambiguous assignment can prevent detection. The primary policy must match a unique description with a valid, unique mark and routing tables.
 
-Boot protection also checks for the literal assignments `table_id=111` and `table_mark=0x111` in the initial settings block of `S05xkeen`. If you set `name_policy`, use a simple literal such as `name_policy="Xkeen"` in that block. Calculated values or duplicate assignments are unsupported. These examples describe a compatible setup. Review your configuration before editing any startup script. The mark `0x111` is reserved for UDP interception and must not be assigned to any policy.
+Boot protection also checks for the literal assignments `table_id=111` and `table_mark=0x111` in the initial settings block of `S05xkeen`. If you set `name_policy`, use a simple literal such as `name_policy="Xkeen"` in that block. Calculated values or duplicate assignments are unsupported. Avoid changing any of these three settings with `read`, `unset` or a `for` loop. These examples describe a compatible setup. Review your configuration before editing any startup script. The mark `0x111` is reserved for UDP interception and must not be assigned to any policy.
 
 For boot protection the policy must name one explicit provider. An existing `no permit global` line still identifies the configured channel while it is blocked. Multiple permitted providers, additional policy directives or a conflicting default provider can prevent verification. Keep the feature off until the reported topology is correct.
 
@@ -243,6 +245,8 @@ The firewall reuses XKeen's IP sets. A destination in `geo_exclude` is allowed u
 
 The panel changes the provider permission in the selected policy and verifies the resulting rules and routes for IPv4 and IPv6. It checks for a blocking rule after the policy table lookup. It compares the running and startup configurations before saving. It refuses an unsupported layout or unrelated unsaved changes. A successful status reads **Включена · KeeneticOS**.
 
+With boot protection active, policy tables may contain only directly connected networks and hosts. The panel checks each prefix or peer address and device against `proto kernel` routes in the `main` table. Routes through a gateway, networks broader than `/8` and split default routes are unsupported. The Hotspot jump must precede `BLANC_DIRECT` rules for both IPv4 and IPv6.
+
 Once KeeneticOS has applied this restriction, clients assigned to that policy can lose normal internet access if Entware cannot start. The control panel and Entware SSH also depend on the storage device. No guarantee is made for the interval before the firmware applies the policy and marks.
 
 The supported setup uses packet-mark changes for permitted IP exceptions, preserves the connection mark and uses PPE for new original-direction connections. Direct exceptions can use the router's main route. Boot protection requires the supported XKeen TPROXY setup and an available local fallback path for UDP. The local fallback rule uses priority 110 and table `43111` to deliver marked packets from the detected bridge to `lo`. If the normal local route is unavailable on disable, the fallback may remain until a reboot.
@@ -268,11 +272,11 @@ Optional boot fields may be absent when boot protection is off. A status showing
 
 The panel saves the Home address and prefix, bridge, policy identity, tables and mark in `/opt/etc/blanc-xkeen/guard.enabled`. The file `/opt/etc/blanc-xkeen/boot.enabled` records the same policy identity and its specific WAN. Upgrades check old markers for compatibility. Never transfer markers to another router or edit them by hand.
 
-The init script `/opt/etc/init.d/S04blanc-guard` attempts to restore existing protection before XKeen starts. The panel startup script and netfilter hook retry this check. If RCI is temporarily unavailable, only previously verified regular filters can be restored from sufficient saved and current local information. A marker containing only an old connection mark is insufficient. An error remains until full verification succeeds.
+The init script `/opt/etc/init.d/S04blanc-guard` attempts to restore existing protection before XKeen starts. The panel startup script and netfilter hook retry this check. Once the panel binds to the Home address, it makes one more attempt to restore previously enabled protection. If the attempt fails, the dashboard remains available for diagnostics. If RCI is temporarily unavailable, only previously verified regular filters can be restored from sufficient saved and current local information. A marker containing only an old connection mark is insufficient. An error remains until full verification succeeds.
 
 After changing the address on the same bridge and policy, restart the panel, inspect the detected settings and explicitly confirm **Восстановить** (Repair) or use `guard on`. For a planned change of bridge, policy, routing tables or managed WAN, first disable the affected protection on the original configuration. Verify and enable it again after the change. For unexpected changes, identify the cause and restore the original association first.
 
-To reapply previously enabled runtime rules, first make sure the intended network is still selected. This command can change the firewall.
+To reapply previously enabled runtime rules, first make sure the intended network is still selected. If the original provider was manually permitted or the startup configuration is temporarily unavailable, `guard ensure` can restore the regular filters and still report a boot protection error. It can change the firewall but leaves provider permissions unchanged.
 
 ```sh
 /opt/sbin/blanc-xkeen guard ensure
