@@ -272,7 +272,7 @@ header { margin-bottom: 24px; }
 #message { flex: 1; }
 dialog { width: min(452px, calc(100% - 32px)); padding: 30px; border: none; background: white; color: inherit; border-radius: 22px; }
 dialog::backdrop { background: #10254465; }
-#target { font-size: 1.08rem; font-weight: 600; margin: 20px 0 10px; overflow-wrap: anywhere; }
+#target, #update-target { font-size: 1.08rem; font-weight: 600; margin: 20px 0 10px; overflow-wrap: anywhere; }
 dialog .actions { justify-content: end; margin-top: 24px; }
 #progress, #guard-progress { color: var(--blue); margin-top: 20px; }
 .busy::before, #progress::before, #guard-progress::before, #initial::before {
@@ -380,7 +380,7 @@ dialog .actions { justify-content: end; margin-top: 24px; }
   #boot-label { font-size: .96rem; }
 }
 
-#profile {
+#profile, #panel-update {
   margin-top: 10px;
   padding: 0 0 9px 35px;
   border-top: 1px solid var(--line);
@@ -388,10 +388,19 @@ dialog .actions { justify-content: end; margin-top: 24px; }
   font-variant-numeric: tabular-nums;
 }
 .profile-heading { display: flex; align-items: center; gap: 12px; }
-#profile-label { font-size: .98rem; letter-spacing: -.02em; }
+#profile-label, #update-label { font-size: .98rem; letter-spacing: -.02em; }
 #profile-url, #profile dt { color: var(--muted); font-size: .82rem; }
-#profile-refresh { margin-left: auto; padding: 0; color: var(--blue); font-size: .85rem; }
-#profile-refresh .icon { width: 16px; height: 16px; color: inherit; }
+#profile-refresh, #update-check, #update-retry { margin-left: auto; padding: 0; color: var(--blue); font-size: .85rem; }
+#profile-refresh .icon, #update-check .icon { width: 16px; height: 16px; color: inherit; }
+#panel-update { margin-top: 3px; padding-bottom: 0; }
+#panel-update .profile-heading { flex-wrap: wrap; min-height: 44px; }
+#panel-version { font-size: .89rem; color: var(--muted); }
+#update-install { color: var(--blue); background: #edf4ff; border-color: transparent; margin: 5px 0; }
+#update-install:enabled:hover { border-color: var(--blue); }
+#update-status { margin-bottom: 7px; color: var(--green); font-size: .89rem; }
+#update-status.warning { color: var(--red); }
+#update-status.busy { color: var(--blue); }
+#update-status.busy::before { margin-right: 8px; }
 #profile dl { display: grid; grid-template-columns: 1.3fr 1.2fr .65fr 1.2fr 1.2fr 1fr; gap: 8px 16px; margin: 0; }
 #profile dd { margin: 1px 0 0; font-size: .89rem; font-weight: 550; }
 #profile dd:empty::before { content: "—"; color: var(--muted); }
@@ -403,13 +412,21 @@ dialog .actions { justify-content: end; margin-top: 24px; }
   #profile dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 740px) {
-  #profile { margin-top: 12px; padding: 0 0 4px; }
+  #profile, #panel-update { margin-top: 12px; padding: 0 0 4px; }
+  #panel-update { padding-top: 4px; }
   .profile-heading { flex-wrap: wrap; gap: 0 10px; }
   #profile dl { margin-top: 5px; }
 }
 @media (max-width: 590px) {
   #profile dl { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 12px; margin-top: 11px; }
   #profile-url { order: 1; width: 100%; }
-  #profile-refresh { font-size: .8rem; gap: 5px; }
+  #profile-refresh, #update-check, #update-retry { font-size: .8rem; gap: 5px; }
+  #update-install { width: 100%; }
   #profile dd { font-size: .85rem; }
+}
+@media (max-width: 440px) {
+  #panel-update { padding-top: 12px; }
+  #update-check, #update-retry { width: 100%; justify-content: start; }
+  #panel-version { margin-left: auto; }
+  #update-status { margin-top: 5px; }
 }

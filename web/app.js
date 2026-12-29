@@ -3,6 +3,7 @@
 const $ = id => document.getElementById(id);
 const dialog = $("confirm");
 const guardDialog = $("guard-confirm");
+const updateDialog = $("update-confirm");
 const password = $("password");
 const source = $("source");
 const search = $("search");
@@ -11,6 +12,10 @@ const updates = window.BroadcastChannel ? new BroadcastChannel("blanc-panel") : 
 let pollTimer, retryTimer, syncPending = false;
 let results = new Map();
 let state, pending, guardChange, busy = false;
+let updateOffer, offerID, offerTimer;
+let updateDeadline = 0, readingUpdate = false;
+const updateWait = 4 * 60 * 1000;
+const updateUnknown = "Не удалось подтвердить результат обновления. Проверьте версию панели и состояние пакета по SSH.";
 
 async function request(action, body) {
   const options = {
@@ -25,12 +30,21 @@ async function request(action, body) {
     options.body = JSON.stringify(body);
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 125000);
+  const timeout = action === "update" ? 6000 : action === "update/install" ? 30000 : 125000;
+  const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const response = await fetch("/api/" + action, { ...options, signal: controller.signal });
-    if (response.status === 204) return null;
+    if (response.status === 204 && action === "logout") return null;
     const value = await response.json();
     if (!response.ok) throw { status: response.status, message: value.error };
+    if (action === "update/check" || action === "update/install") {
+      const u = value?.update;
+      const install = action === "update/install";
+      if (response.status !== (install ? 202 : 200) || !u?.installed || !value.revision ||
+          !value.probe || !Array.isArray(value.locations) || install && !u.installing && !u.result && !u.unavailable) {
+        throw new Error("Invalid update response");
+      }
+    }
     return value;
   } finally {
     clearTimeout(timer);
@@ -58,7 +72,8 @@ function reveal(show) {
 function signedOut(message = "") {
   clearTimeout(pollTimer);
   clearTimeout(retryTimer);
-  state = pending = guardChange = null;
+  state = pending = guardChange = updateOffer = null;
+  renderUpdate();
   results.clear();
   for (const el of document.querySelectorAll(".exit")) showExit(el, null);
   $("best-name").textContent = $("best-time").textContent = $("probe-info").textContent = "";
@@ -151,9 +166,13 @@ function guardProblem() {
     || (g.enabled && !policyReady()) || (!!g.bootEnabled && (!providerReady() || state.bootMismatch !== false));
 }
 
+function changeLocked() {
+  return state.probe.running || !!state.update?.installing;
+}
+
 function guardAllowed(enabled, boot = false) {
   const g = state?.guard;
-  if (!g || state.probe.running) return false;
+  if (!g || changeLocked()) return false;
   if (boot) {
     return providerReady() && state.bootMismatch === false && g.enabled && (!!g.bootEnabled || (enabled && g.active && !guardProblem()));
   }
@@ -172,6 +191,63 @@ function renderProfile() {
   $("profile-tables").textContent = p?.table4 && p.table6 ? p.table4 + " / " + p.table6 : "";
   $("profile-wan").textContent = p?.wan || "";
   setError("profile-error", state?.homeError || p?.error || p?.policyError || p?.wanError);
+}
+
+function updateMessage(message = "", warning = false, waiting = false) {
+  setError("update-status", message);
+  $("update-status").classList.toggle("warning", warning);
+  $("update-status").classList.toggle("busy", waiting);
+}
+
+function hasOffer(u) {
+  return u?.checked && u.available && u.id && !u.installing && !u.unavailable && !u.error && !u.result;
+}
+
+// The server checks the actual expiry, including for offers made in another
+// tab. Also dismiss a confirmation left open in this tab for ten minutes.
+function watchOffer(id) {
+  if (id === offerID) return;
+  clearTimeout(offerTimer);
+  offerID = id;
+  if (!id) return;
+  offerTimer = setTimeout(() => {
+    if (state?.update?.id !== id) return;
+    state.update = { installed: state.update.installed, checked: false, installing: false };
+    renderUpdate();
+    updateMessage("Предложение устарело. Повторите проверку обновлений.", true);
+  }, 10 * 60 * 1000);
+}
+
+function renderUpdate() {
+  const u = state?.update;
+  const offered = hasOffer(u);
+  watchOffer(offered ? u.id : null);
+  if (updateDialog.open && (!offered || updateOffer?.id !== u.id || updateOffer.revision !== state.revision ||
+      updateOffer.available !== u.available || !homeReady() || changeLocked())) updateDialog.close();
+  $("panel-update").hidden = !u;
+  $("panel-version").textContent = u?.installed || "";
+  $("update-install").hidden = !offered;
+  $("update-install").textContent = offered ? "Установить " + u.available : "";
+  $("update-check").hidden = !!u?.installing;
+  $("update-retry").hidden = true;
+  if (u?.installing) {
+    if (!updateDeadline) updateDeadline = Date.now() + updateWait;
+    if (Date.now() >= updateDeadline) {
+      $("update-retry").hidden = false;
+      updateMessage(updateUnknown, true);
+    } else {
+      const target = u.target ? " " + u.target : "";
+      updateMessage("Устанавливаем обновление" + target + ". Ждём перезапуска панели…", false, true);
+    }
+    return;
+  }
+  updateDeadline = 0;
+  if (!u || offered) updateMessage();
+  else if (u.error || u.unavailable || u.result === "failed") updateMessage(u.error || updateUnknown, true);
+  else if (u.result === "updated" && u.target && u.target === u.installed) updateMessage("Панель обновлена до " + u.installed + ".");
+  else if (u.result || u.available || u.id || !u.installed) updateMessage(updateUnknown, true);
+  else if (u.checked) updateMessage("Установлена последняя версия.");
+  else updateMessage();
 }
 
 function renderGuard() {
@@ -215,8 +291,10 @@ function renderGuard() {
 }
 
 function renderControls() {
-  const running = state.probe.running;
+  const running = changeLocked();
   const locked = running || !homeReady();
+  $("update-check").disabled = $("update-install").disabled = locked || busy;
+  $("probe-stop").disabled = !!state.update?.installing;
   const native = !!state.guard?.bootEnabled;
   $("renew").disabled = $("restore").disabled = running || guardProblem();
   $("change").disabled = $("refresh").disabled = $("import-form").querySelector(".primary").disabled = locked;
@@ -278,7 +356,7 @@ function renderProbe() {
   showExit($("best-exit"), results.get(best.id));
   $("best-time").textContent = formatProbe(results.get(best.id));
   $("choose-best").hidden = current || !state.configured;
-  $("choose-best").disabled = guardProblem();
+  $("choose-best").disabled = changeLocked() || guardProblem();
   $("choose-best").onclick = () => ask(best);
 }
 
@@ -325,7 +403,7 @@ function renderList() {
       button.classList.add("unavailable");
       button.querySelector(".right use").setAttribute("href", "#i-alert");
     }
-    button.disabled = state.probe.running || guardProblem() || current || !!item.reason || !state.configured;
+    button.disabled = changeLocked() || guardProblem() || current || !!item.reason || !state.configured;
     button.addEventListener("click", () => ask(item));
     list.append(button);
     count++;
@@ -371,13 +449,14 @@ function display(next, reset = false) {
   }
   if (reset || !previous || !!previous.locations.length !== filled) importForm(!filled);
   renderProfile();
+  renderUpdate();
   renderGuard();
   renderProbe();
   renderList();
 }
 
 function ask(item) {
-  if (busy || state.probe.running || guardProblem()) return;
+  if (busy || changeLocked() || guardProblem()) return;
   pending = { action: item ? "apply" : "restore", id: item?.id, revision: state.revision };
   const renewing = item && item.id === state.current && state.parametersChanged;
   $("question").textContent = renewing ? "Применить новые параметры?" : item ? "Сменить локацию?" : "Вернуть настройки из копии?";
@@ -410,6 +489,7 @@ function loading(action, value) {
   busy = value;
   const button = action === "login" ? $("login-form").querySelector(".primary")
     : action === "import" ? $("import-form").querySelector(".primary")
+    : action === "update/check" ? $("update-check") : action === "update/install" ? $("update-install")
     : action === "probe/stop" ? $("probe-stop") : $(action);
   const buttons = action === "state" ? [$("profile-refresh"), $("guard-retry")] : [button];
   for (const control of buttons) {
@@ -418,6 +498,8 @@ function loading(action, value) {
     if (control.tagName === "BUTTON") control.disabled = value;
   }
   if (!value && state) renderControls();
+  if (value && action === "update/check") updateMessage("Проверяем обновления на GitHub…", false, true);
+  if (value && action === "update/install") updateMessage("Запускаем установку…", false, true);
   $("dashboard").setAttribute("aria-busy", String(value));
   $("login-form").setAttribute("aria-busy", String(value));
   if (action === "apply" || action === "restore") {
@@ -432,7 +514,58 @@ function loading(action, value) {
 
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if (state?.probe.running && !busy && !document.hidden) pollTimer = setTimeout(pollProbe, 1000);
+  if (!state || busy || document.hidden) return;
+  if (state.update?.installing) {
+    if (readingUpdate) return;
+    if (Date.now() >= updateDeadline) renderUpdate();
+    else pollTimer = setTimeout(pollUpdate, 2500);
+  } else if (state.probe.running) pollTimer = setTimeout(pollProbe, 1000);
+}
+
+function reopenPanel() {
+  signedOut("Войдите снова, чтобы проверить результат обновления.");
+  // Load all client assets from the returned service, including the login form.
+  window.location.reload();
+}
+
+async function pollUpdate() {
+  const view = state;
+  if (!view?.update?.installing || busy || readingUpdate || document.hidden) return;
+  if (Date.now() >= updateDeadline) {
+    renderUpdate();
+    return;
+  }
+  readingUpdate = true;
+  try {
+    const u = await request("update");
+    if (state !== view || busy) return;
+    if (!u?.installed || typeof u.installing !== "boolean") {
+      updateDeadline = Date.now();
+      return;
+    }
+    if (u.installed !== view.update.installed) {
+      reopenPanel();
+      return;
+    }
+    if (u.installing) {
+      state.update = u;
+      renderUpdate();
+      return;
+    }
+    // A disconnected POST may not have reached the server. An earlier
+    // successful installation isn't evidence for the requested target.
+    if (!u.result && !u.unavailable || u.result === "updated" && view.update.target && u.target !== view.update.target) {
+      u.error = updateUnknown;
+    }
+    display({ ...view, update: u });
+  } catch (error) {
+    if (state !== view || busy) return;
+    if (error.status === 401) reopenPanel();
+    else if (error.status !== 423) updateMessage("Панель временно недоступна. Ждём подключения…", false, true);
+  } finally {
+    readingUpdate = false;
+    if (state?.update?.installing) schedulePoll();
+  }
 }
 
 async function pollProbe() {
@@ -462,6 +595,7 @@ async function pollProbe() {
 
 function synchronize() {
   if (busy) syncPending = true;
+  else if (state?.update?.installing) schedulePoll();
   else if (state) run("state");
 }
 
@@ -480,6 +614,8 @@ function retryState(attempt) {
 async function run(action, data, attempt = 0) {
   if (busy) return;
   const revision = state?.revision;
+  const updating = action === "update/check" || action === "update/install";
+  const target = state?.update?.available;
   const renewing = action === "apply" && state?.parametersChanged && data?.id === state.current;
   clearTimeout(pollTimer);
   clearTimeout(retryTimer);
@@ -502,8 +638,19 @@ async function run(action, data, attempt = 0) {
   } catch (error) {
     let message = error.status ? error.message : "Нет ответа от панели. Проверьте подключение к домашней сети и обновите страницу.";
     if (error.status === 401 && action !== "login") {
-      signedOut(action === "state" && !state ? "" : message);
+      if (state?.update?.installing && action !== "logout") reopenPanel();
+      else signedOut(action === "state" && !state ? "" : message);
       return;
+    }
+    if (action === "update/install" && !error.status) {
+      display({ ...state, update: { installed: state.update.installed, installing: true, target } });
+      updateMessage("Связь прервалась. Проверяем, началась ли установка…", false, true);
+      updates?.postMessage("changed");
+      return;
+    }
+    if (updating) {
+      state.update = { installed: state.update.installed, checked: false, installing: false };
+      renderUpdate();
     }
     // A write may already have taken effect, including in another tab.
     // Discard the previous guard reading until a fresh dashboard arrives.
@@ -531,7 +678,9 @@ async function run(action, data, attempt = 0) {
         else message += " Проверьте статус Kill Switch ещё раз.";
       }
     }
-    if (action === "import" && !$("import-form").hidden) {
+    if (updating) {
+      if (!state.update?.installing) updateMessage(message, true);
+    } else if (action === "import" && !$("import-form").hidden) {
       setError("import-error", message);
     } else {
       notice(message, true);
@@ -539,7 +688,7 @@ async function run(action, data, attempt = 0) {
     }
   } finally {
     loading(action, false);
-    if (action !== "state" || revision !== state?.revision || !state?.guard) {
+    if (action !== "state" || revision !== state?.revision || !state?.guard || state.update?.installing) {
       if (dialog.open) dialog.close();
       if (guardDialog.open) guardDialog.close();
     }
@@ -565,7 +714,7 @@ $("change").onclick = () => { if (!busy && !$("change").disabled) importForm($("
 $("cancel-import").onclick = () => { if (!busy) importForm(false); };
 $("import-form").onsubmit = event => {
   event.preventDefault();
-  if (busy || state.probe.running || !homeReady()) return;
+  if (busy || changeLocked() || !homeReady()) return;
   const value = source.value;
   source.value = "";
   run("import", { revision: state.revision, source: value });
@@ -576,6 +725,32 @@ $("renew").onclick = () => {
   if (loc && state.parametersChanged) ask(loc);
 };
 $("restore").onclick = () => ask(null);
+$("update-check").onclick = () => {
+  if (!busy && !$("update-check").disabled) run("update/check", { revision: state.revision });
+};
+$("update-install").onclick = () => {
+  const u = state?.update;
+  if (busy || !hasOffer(u) || changeLocked() || !homeReady()) return;
+  updateOffer = { id: u.id, revision: state.revision, available: u.available };
+  $("update-target").textContent = u.installed + " → " + u.available;
+  updateDialog.showModal();
+};
+$("update-cancel").onclick = () => updateDialog.close();
+updateDialog.onclose = () => { updateOffer = null; $("update-target").textContent = ""; };
+$("update-accept").onclick = () => {
+  if (busy || !updateDialog.open || !updateOffer || !hasOffer(state?.update) || changeLocked() || !homeReady()) return;
+  const { id, revision, available } = updateOffer;
+  updateDialog.close();
+  if (id === state.update.id && revision === state.revision && available === state.update.available) {
+    run("update/install", { id, revision, confirm: true });
+  }
+};
+$("update-retry").onclick = () => {
+  if (busy || !state?.update?.installing || $("update-retry").hidden) return;
+  updateDeadline = Date.now() + updateWait;
+  renderUpdate();
+  pollUpdate();
+};
 $("guard-toggle").onclick = () => askGuard(!state.guard?.active);
 $("profile-refresh").onclick = $("guard-retry").onclick = () => run("state");
 $("boot-toggle").onclick = () => askGuard(!state.guard?.bootEnabled, true);
@@ -594,7 +769,7 @@ $("cancel").onclick = () => dialog.close();
 dialog.oncancel = event => { if (busy) event.preventDefault(); };
 dialog.onclose = () => { pending = null; showExit($("target-exit"), null); };
 $("accept").onclick = () => {
-  if (!pending || pending.revision !== state?.revision || state.probe.running || guardProblem()) return;
+  if (!pending || pending.revision !== state?.revision || changeLocked() || guardProblem()) return;
   const { action, revision, id } = pending;
   run(action, { revision, id });
 };

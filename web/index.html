@@ -20,6 +20,7 @@
     <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 5 3 11l6 6M3 11h11.5A5.5 5.5 0 0 1 20 16.5V19"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M9.4 14.6 14.6 9.4m-2.8-2.8L14 4.4a4 4 0 0 1 5.6 5.6l-3.2 3.2a4 4 0 0 1-5.6 0M12.2 17.4 10 19.6A4 4 0 0 1 4.4 14l3.2-3.2a4 4 0 0 1 5.6 0"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 4v5.5H15M3.5 20v-5.5H9m11.4-5a8.7 8.7 0 0 0-16.1-1m-.7 6a8.7 8.7 0 0 0 16.1 1"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.6" cy="10.6" r="7.3"/><path d="m16 16 5 5"/></symbol>
     <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
@@ -108,6 +109,16 @@
         </dl>
         <p id="profile-error" role="status" hidden></p>
       </section>
+      <section id="panel-update" aria-labelledby="update-label" hidden>
+        <div class="profile-heading">
+          <h3 id="update-label">Версия панели</h3>
+          <span id="panel-version" dir="ltr"></span>
+          <button type="button" id="update-check" class="quiet"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Проверить обновления</button>
+          <button type="button" id="update-install" class="secondary" aria-haspopup="dialog" hidden></button>
+          <button type="button" id="update-retry" class="quiet" hidden>Проверить состояние</button>
+        </div>
+        <p id="update-status" role="status" aria-atomic="true" hidden></p>
+      </section>
     </section>
 
     <div id="notice" class="notice" hidden>
@@ -191,6 +202,15 @@
       <button class="primary" id="accept">Переключить</button>
     </div>
     <p id="progress" aria-live="polite" hidden>Проверяем конфигурацию и перезапускаем XKeen. Это может занять до 80 секунд.</p>
+  </dialog>
+  <dialog id="update-confirm" aria-labelledby="update-question" aria-describedby="update-target update-note">
+    <h2 id="update-question">Обновить панель?</h2>
+    <p id="update-target" dir="ltr"></p>
+    <p id="update-note" class="hint">Перед установкой панель проверит пакет и создаст резервную копию. Панель ненадолго перезапустится. Затем войдите снова, чтобы увидеть результат. Настройки VPN сохранятся.</p>
+    <div class="actions">
+      <button type="button" class="secondary" id="update-cancel" autofocus>Отмена</button>
+      <button type="button" class="primary" id="update-accept">Установить</button>
+    </div>
   </dialog>
   <dialog id="guard-confirm" aria-labelledby="guard-question">
     <h2 id="guard-question"></h2>

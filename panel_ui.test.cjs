@@ -20,12 +20,18 @@ class Element {
   replaceChildren(child) { this.child = child; }
   append(child) { this.child = child; }
   addEventListener() {}
+  focus() { this.focused = true; }
   showModal() { this.open = true; }
   close() { this.open = false; this.onclose?.(); }
 }
 
 const on = { enabled: true, active: true };
 const off = { enabled: false, active: false };
+const installed = { installed: "1.6.0-1", installing: false, checked: false };
+const offered = { ...installed, checked: true, id: "opaque", available: "1.6.1-1" };
+const installing = { ...installed, installing: true, target: offered.available };
+const updated = { ...installed, installed: offered.available, target: offered.available, result: "updated" };
+const withUpdate = update => ({ guard: on, update, revision: "r1" });
 
 const detected = {
   arch: "mipsel-3.4", address: "10.13.6.9", prefix: 23, bridge: "br5", url: "https://10.13.6.9:9443",
@@ -40,24 +46,46 @@ async function panel(...replies) {
     getElementById: id => el[id], createDocumentFragment: () => new Element(),
     addEventListener() {}, querySelectorAll: () => [],
   };
-  const requests = [], posts = [], channel = { postMessage() {} };
+  const requests = [], posts = [], pages = [], channel = { postMessage() {} };
+  const timers = new Map();
+  let now = Date.now();
+  class Clock extends Date { static now() { return now; } }
+  const setTimeout = (fn, delay) => {
+    const token = {};
+    timers.set(token, { fn, due: now + delay });
+    return token;
+  };
+  const clearTimeout = token => timers.delete(token);
+  const tick = async (elapsed = 5000) => {
+    now += elapsed;
+    for (const [token, timer] of [...timers]) {
+      if (timers.has(token) && timer.due <= now) {
+        timers.delete(token);
+        timer.fn();
+      }
+    }
+    await settle();
+  };
   function BroadcastChannel() { return channel; }
   async function fetch(url, options) {
     requests.push(options.method + " " + url);
     if (options.body) posts.push(JSON.parse(options.body));
-    const reply = replies.shift();
+    const reply = await replies.shift();
     if (!reply) throw new TypeError("offline");
     if (typeof reply === "number") return { ok: false, status: reply, json: () => ({ error: "Ошибка" }) };
-    return { ok: true, status: 200, json: () => ({
-      profile: detected, guard: reply, bootMismatch: false, revision: String(requests.length), configured: true, backup: true,
+    if (reply.failure) return { ok: false, status: reply.failure, json: () => ({ error: reply.error }) };
+    if (url === "/api/update") return { ok: true, status: 200, json: () => reply };
+    return { ok: true, status: url === "/api/update/install" ? 202 : 200, json: () => ({
+      profile: detected, guard: reply, update: installed, bootMismatch: false, revision: String(requests.length), configured: true, backup: true,
       active: [], probe: { results: [] }, locations: [{ id: "1", name: "Berlin" }],
       ...(reply.guard ? reply : {}),
     }) };
   }
-  const window = { addEventListener() {}, scrollTo() {}, BroadcastChannel };
-  vm.runInNewContext(script, { window, document, BroadcastChannel, fetch, AbortController, setTimeout, clearTimeout });
+  const window = { addEventListener() {}, scrollTo() {}, BroadcastChannel,
+    location: { search: "", replace(url) { pages.push(url); }, reload() { pages.push("reload"); } } };
+  vm.runInNewContext(script, { window, document, BroadcastChannel, fetch, AbortController, setTimeout, clearTimeout, Date: Clock });
   await settle();
-  return { el, requests, posts, channel };
+  return { el, requests, posts, channel, pages, tick, timers };
 }
 
 function assertUnconfirmed(el) {
@@ -295,4 +323,243 @@ test("an unowned WAN denial is explained separately from the regular guard", asy
   const { el } = await panel({ guard: on, bootMismatch: true });
   assert.ok(el["boot-toggle"].disabled && !el["guard-toggle"].disabled);
   assert.ok(el["boot-note"].textContent.includes("уже запрещён"));
+});
+
+test("panel version is visible with no locations and checks only on explicit request", async () => {
+  const empty = { ...withUpdate(installed), locations: [] };
+  const { el, requests, posts, tick } = await panel(empty, empty, { ...empty, update: { ...installed, checked: true } });
+  assert.equal(el["panel-version"]?.textContent, installed.installed);
+  assert.ok(!el["panel-update"].hidden && !el["update-check"].disabled && el["update-install"].hidden);
+  assert.ok(el["update-status"].hidden);
+  el["profile-refresh"].onclick();
+  await settle();
+  await tick(600000);
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/state"]);
+  el["update-check"].onclick();
+  assert.ok(el["update-check"].disabled);
+  await settle();
+  assert.deepEqual(requests.slice(2), ["POST /api/update/check"]);
+  assert.deepEqual(posts, [{ revision: "r1" }]);
+  assert.ok(el["update-install"].hidden && !el["update-check"].disabled);
+  assert.match(el["update-status"].textContent, /последняя|актуальн|нет обновлений/i);
+});
+
+test("panel update has a distinct confirmation, cancellation never changes VPN or installs", async () => {
+  const { el, requests } = await panel(withUpdate(installed), withUpdate(offered));
+  assert.ok(el["update-check"], "missing version control");
+  el["update-check"].onclick();
+  await settle();
+  assert.ok(!el["update-install"].hidden);
+  assert.match(el["update-install"].textContent, /Установить 1\.6\.1-1/);
+  el["update-install"].onclick();
+  assert.ok(el["update-confirm"].open && !el.confirm.open && !el["guard-confirm"].open);
+  assert.match(el["update-target"].textContent, /1\.6\.0-1.*1\.6\.1-1/);
+  el["update-cancel"].onclick();
+  el["update-accept"].onclick();
+  assert.ok(!el["update-confirm"].open);
+  assert.deepEqual(requests, ["GET /api/state", "POST /api/update/check"]);
+});
+
+test("panel update confirmation closes when another tab replaces the offer at the same revision", async () => {
+  const { el, channel, requests } = await panel(withUpdate(offered), withUpdate({ ...offered, id: "other" }));
+  assert.ok(el["update-install"], "missing install action");
+  el["update-install"].onclick();
+  assert.ok(el["update-confirm"].open);
+  channel.onmessage();
+  await settle();
+  assert.ok(!el["update-confirm"].open);
+  el["update-accept"].onclick();
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/state"]);
+});
+
+test("panel update conflicts invalidate expired offers and never replay an install", async () => {
+  const { el, posts, requests } = await panel(withUpdate(offered), { failure: 409, error: "Предложение устарело" }, on);
+  assert.ok(el["update-install"]);
+  el["update-install"].onclick();
+  el["update-accept"].onclick();
+  el["update-accept"].onclick();
+  await settle();
+  assert.ok(el["update-install"].hidden && !el["update-confirm"].open);
+  assert.match(el["update-status"].textContent, /устарело/);
+  assert.deepEqual(requests, ["GET /api/state", "POST /api/update/install", "GET /api/state"]);
+  assert.deepEqual(posts, [{ revision: "r1", id: "opaque", confirm: true }]);
+});
+
+test("panel update outages and bad signatures are distinct, retry is manual", async () => {
+  for (const [failure, error] of [[502, "Нет ответа от GitHub"], [429, "GitHub ограничил запросы"], [422, "Не удалось проверить подпись"]]) {
+    const { el, requests, tick } = await panel(on, { failure, error }, on);
+    assert.ok(el["update-check"]);
+    el["update-check"].onclick();
+    await settle();
+    await tick(600000);
+    assert.ok(el["update-status"].textContent.includes(error));
+    assert.ok(!el["update-check"].disabled && el["update-install"].hidden && !el["guard-toggle"].disabled);
+    assert.equal(requests.filter(x => x.startsWith("POST")).length, 1);
+  }
+});
+
+test("panel update storage failures and invalid outcomes are never reported as success", async () => {
+  for (const update of [
+    { ...installed, unavailable: true, error: "Проверьте накопитель /opt" },
+    { ...installed, target: offered.available, result: "updated" },
+    { ...installed, result: "unknown" },
+    { ...offered, id: "" },
+  ]) {
+    const { el, timers } = await panel(withUpdate(update));
+    assert.ok(el["update-status"] && !el["update-status"].hidden);
+    assert.match(el["update-status"].textContent, /проверьте|не удалось/i);
+    assert.doesNotMatch(el["update-status"].textContent, /панель обновлена|последняя версия/i);
+    assert.ok(el["update-install"].hidden && !el["guard-toggle"].disabled && !el.probe.disabled);
+    assert.equal(timers.size, 0);
+  }
+});
+
+test("panel update cannot start during a probe or with a changed Home", async () => {
+  for (const extra of [{ probe: { results: [], running: true } }, { homeError: "Изменился мост" }]) {
+    const { el, requests } = await panel({ ...withUpdate(offered), ...extra });
+    assert.ok(el["update-check"]?.disabled && el["update-install"]?.disabled);
+    el["update-check"].onclick();
+    el["update-install"].onclick();
+    el["update-accept"].onclick();
+    assert.ok(!el["update-confirm"].open);
+    assert.deepEqual(requests, ["GET /api/state"]);
+  }
+});
+
+test("panel update locks conflicting controls, closes stale dialogs and leaves logout available", async () => {
+  const { el, requests, channel, timers, tick } = await panel(withUpdate(installed), withUpdate(installing), off);
+  el.restore.onclick();
+  assert.ok(el.confirm.open);
+  channel.onmessage();
+  await settle();
+  assert.ok(!el.confirm.open);
+  for (const id of ["guard-toggle", "boot-toggle", "change", "refresh", "probe", "renew", "restore", "update-check"]) {
+    assert.ok(el[id]?.disabled, id);
+  }
+  assert.ok(el.list.child.child.disabled && el["import-form"].querySelector(".primary").disabled && !el.logout.disabled);
+  assert.match(el["update-status"].textContent, /1\.6\.1-1/);
+  el.logout.onclick();
+  await settle();
+  await tick();
+  assert.equal(el["panel-version"].textContent, "");
+  assert.equal(timers.size, 0);
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/state", "POST /api/logout"]);
+});
+
+for (const [kind, reply] of [["an accepted", withUpdate(installing)], ["a lost", null]]) {
+  test("panel update follows " + kind + " install with bounded local reads and reopens login on 401", async () => {
+    const { el, posts, requests, tick, pages, timers } = await panel(withUpdate(offered), reply, 423, null, installing, 401);
+    assert.ok(el["update-install"]);
+    el["update-install"].onclick();
+    el["update-accept"].onclick();
+    await settle();
+    assert.ok(!el["update-confirm"].open && el.probe.disabled);
+    assert.equal(timers.size, 1);
+    for (let n = 0; n < 4; n++) await tick();
+    assert.deepEqual(posts, [{ revision: "r1", id: "opaque", confirm: true }]);
+    assert.deepEqual(requests, ["GET /api/state", "POST /api/update/install", ...Array(4).fill("GET /api/update")]);
+    assert.equal(pages.length, 1);
+    assert.ok(!el.login.hidden && el.dashboard.hidden);
+    assert.doesNotMatch(el["login-error"].textContent, /обновлена|успешно/i);
+    assert.equal(timers.size, 0);
+  });
+}
+
+test("panel update reports worker failure, unlocks controls and stops polling", async () => {
+  const failure = { ...installed, target: offered.available, result: "failed", error: "Ошибка opkg. Проверьте SSH." };
+  const { el, requests, tick, timers, pages } = await panel(withUpdate(installing), failure);
+  await tick();
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/update"]);
+  assert.match(el["update-status"].textContent, /Ошибка opkg/);
+  assert.ok(!el.probe.disabled && !el["update-check"].disabled);
+  assert.deepEqual(pages, []);
+  assert.equal(timers.size, 0);
+});
+
+test("panel update after sign-in shows verified outcome without another reload or check", async () => {
+  const { el, pages, timers, requests, tick } = await panel(401, withUpdate({ ...installing, installed: offered.available }), updated);
+  el.password.value = "dummy";
+  el["login-form"].onsubmit({ preventDefault() {} });
+  await settle();
+  await tick();
+  assert.equal(el.password.value, "");
+  assert.equal(el["panel-version"]?.textContent, updated.installed);
+  assert.match(el["update-status"].textContent, /обновлена/i);
+  assert.deepEqual(pages, []);
+  assert.deepEqual(requests, ["GET /api/state", "POST /api/login", "GET /api/update"]);
+  assert.equal(timers.size, 0);
+});
+
+test("panel update times out without claiming success and resumes only after a manual read", async () => {
+  const { el, requests, tick, timers } = await panel(withUpdate(installing), null, { ...installed, result: "failed", error: "Прервано" });
+  await tick();
+  await tick(600000);
+  assert.equal(timers.size, 0);
+  assert.ok(el["update-retry"] && !el["update-retry"].hidden);
+  assert.match(el["update-status"].textContent, /SSH/);
+  el["update-retry"].onclick();
+  await settle();
+  assert.ok(el["update-retry"].hidden);
+  assert.match(el["update-status"].textContent, /Прервано/);
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/update", "GET /api/update"]);
+});
+
+test("panel update ignores a progress response that arrives after logout", async () => {
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const { el, requests, pages, tick, timers } = await panel(withUpdate(installing), pending, off);
+  await tick();
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/update"]);
+  el.logout.onclick();
+  await settle();
+  finish(updated);
+  await settle();
+  assert.ok(el.dashboard.hidden && !el.login.hidden);
+  assert.equal(timers.size, 0);
+  assert.deepEqual(pages, []);
+});
+
+test("panel update expires an open confirmation without a scheduled check", async () => {
+  const { el, requests, tick } = await panel(withUpdate(offered));
+  el["update-install"].onclick();
+  await tick(600000);
+  assert.ok(!el["update-confirm"].open && el["update-install"].hidden);
+  assert.ok(!el["update-check"].disabled);
+  assert.match(el["update-status"].textContent, /устарело/);
+  el["update-accept"].onclick();
+  assert.deepEqual(requests, ["GET /api/state"]);
+});
+
+test("panel update never overlaps status reads after a notification from another tab", async () => {
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const { requests, tick, timers, channel } = await panel(withUpdate(installing), pending);
+  await tick();
+  channel.onmessage();
+  await tick(2500);
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/update"]);
+  finish({ ...installed, result: "failed", error: "Прервано" });
+  await settle();
+  assert.equal(timers.size, 0);
+});
+
+test("panel update reconciles an ambiguous acceptance and rejects historical success", async () => {
+  const previous = { ...installed, target: installed.installed, result: "updated" };
+  const { el, requests, tick, timers } = await panel(withUpdate(offered), withUpdate(installed), previous);
+  el["update-install"].onclick();
+  el["update-accept"].onclick();
+  await settle();
+  await tick();
+  assert.deepEqual(requests, ["GET /api/state", "POST /api/update/install", "GET /api/update"]);
+  assert.doesNotMatch(el["update-status"].textContent, /панель обновлена/i);
+  assert.match(el["update-status"].textContent, /не удалось подтвердить/i);
+  assert.equal(timers.size, 0);
+});
+
+test("panel update reloads returned client code even if another tab already restored the session", async () => {
+  const { requests, tick, timers, pages } = await panel(withUpdate(installing), updated);
+  await tick();
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/update"]);
+  assert.equal(pages.length, 1);
+  assert.equal(timers.size, 0);
 });
