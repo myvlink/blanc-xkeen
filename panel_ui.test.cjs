@@ -563,3 +563,81 @@ test("panel update reloads returned client code even if another tab already rest
   assert.equal(pages.length, 1);
   assert.equal(timers.size, 0);
 });
+
+test("dashboard version change reloads the client on profile refresh during an install", async () => {
+  const { el, requests, pages, timers, tick } = await panel(withUpdate(installing), withUpdate(updated));
+  el["profile-refresh"].onclick();
+  await settle();
+  await tick();
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/state"]);
+  assert.deepEqual(pages, ["reload"]);
+  assert.ok(el.dashboard.hidden);
+  assert.doesNotMatch(el["update-status"].textContent, /панель обновлена/i);
+  assert.equal(timers.size, 0);
+});
+
+test("dashboard version change reloads a resynchronized tab even if it missed the install", async () => {
+  const { channel, requests, pages, timers } = await panel(withUpdate(installed), withUpdate(updated));
+  channel.onmessage();
+  await settle();
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/state"]);
+  assert.deepEqual(pages, ["reload"]);
+  assert.equal(timers.size, 0);
+});
+
+test("dashboard version change during conflict recovery stops before touching the cleared session", async () => {
+  const { el, requests, pages, timers } = await panel(withUpdate(offered), 409, withUpdate(updated));
+  el["update-install"].onclick();
+  el["update-accept"].onclick();
+  await settle();
+  assert.deepEqual(requests, ["GET /api/state", "POST /api/update/install", "GET /api/state"]);
+  assert.deepEqual(pages, ["reload"]);
+  assert.ok(el.dashboard.hidden && el["update-status"].hidden && el.notice.hidden);
+  assert.equal(timers.size, 0);
+});
+
+test("dashboard version already loaded at sign-in tolerates repeated full reads", async () => {
+  const { el, channel, requests, pages, timers } = await panel(401, withUpdate(updated), withUpdate(updated), withUpdate(updated));
+  el.password.value = "dummy";
+  el["login-form"].onsubmit({ preventDefault() {} });
+  await settle();
+  el["profile-refresh"].onclick();
+  await settle();
+  channel.onmessage();
+  await settle();
+  assert.deepEqual(requests, ["GET /api/state", "POST /api/login", "GET /api/state", "GET /api/state"]);
+  assert.deepEqual(pages, []);
+  assert.match(el["update-status"].textContent, /обновлена/i);
+  assert.equal(timers.size, 0);
+});
+
+test("install target rejects historical success in a 202 and reconciles with local reads only", async () => {
+  const historical = { ...installed, result: "updated", target: installed.installed };
+  const { el, requests, timers, tick, pages } = await panel(withUpdate(offered), withUpdate(historical),
+    installing, { ...installed, result: "failed", error: "Установка прервана", target: offered.available });
+  el["update-install"].onclick();
+  el["update-accept"].onclick();
+  await settle();
+  assert.doesNotMatch(el["update-status"].textContent, /панель обновлена/i);
+  assert.ok(el.probe.disabled);
+  await tick();
+  await tick();
+  assert.deepEqual(requests, ["GET /api/state", "POST /api/update/install", "GET /api/update", "GET /api/update"]);
+  assert.match(el["update-status"].textContent, /Установка прервана/);
+  assert.deepEqual(pages, []);
+  assert.equal(timers.size, 0);
+});
+
+test("install target rejects historical success from a full dashboard while awaiting a result", async () => {
+  const historical = { ...installed, result: "updated", target: installed.installed };
+  const { el, requests, pages, timers } = await panel(withUpdate(installing), withUpdate({ ...historical }), withUpdate({ ...historical }));
+  for (let i = 0; i < 2; i++) {
+    el["profile-refresh"].onclick();
+    await settle();
+    assert.doesNotMatch(el["update-status"].textContent, /панель обновлена/i);
+  }
+  assert.deepEqual(requests, ["GET /api/state", "GET /api/state", "GET /api/state"]);
+  assert.match(el["update-status"].textContent, /не удалось подтвердить/i);
+  assert.deepEqual(pages, []);
+  assert.equal(timers.size, 0);
+});

@@ -17,7 +17,7 @@ let updateDeadline = 0, readingUpdate = false;
 const updateWait = 4 * 60 * 1000;
 const updateUnknown = "Не удалось подтвердить результат обновления. Проверьте версию панели и состояние пакета по SSH.";
 
-async function request(action, body) {
+async function request(action, body, expectedTarget) {
   const options = {
     method: body ? "POST" : "GET",
     credentials: "same-origin",
@@ -41,7 +41,8 @@ async function request(action, body) {
       const u = value?.update;
       const install = action === "update/install";
       if (response.status !== (install ? 202 : 200) || !u?.installed || !value.revision ||
-          !value.probe || !Array.isArray(value.locations) || install && !u.installing && !u.result && !u.unavailable) {
+          !value.probe || !Array.isArray(value.locations) ||
+          install && !u.unavailable && (u.target !== expectedTarget || !u.installing && !u.result)) {
         throw new Error("Invalid update response");
       }
     }
@@ -416,6 +417,19 @@ function renderList() {
 
 function display(next, reset = false) {
   const previous = state;
+  // Another tab may already have signed in to the restarted service.
+  // A full dashboard can then reveal a new build before the next poll.
+  const before = previous?.update, u = next.update;
+  if (before?.installed && u?.installed && before.installed !== u.installed) {
+    reopenPanel();
+    return false;
+  }
+  // Preserve the requested target across repeated reads. A disconnected
+  // POST may leave a previous success record on the service.
+  if (u && !u.installing && (before?.installing && !u.result && !u.unavailable ||
+      u.result === "updated" && before?.target && u.target !== before.target)) {
+    next.update = { installed: u.installed, target: before.target, error: updateUnknown };
+  }
   state = next;
   const filled = state.locations.length > 0;
   const selected = state.locations.find(item => item.id === state.current);
@@ -453,6 +467,7 @@ function display(next, reset = false) {
   renderGuard();
   renderProbe();
   renderList();
+  return true;
 }
 
 function ask(item) {
@@ -543,19 +558,10 @@ async function pollUpdate() {
       updateDeadline = Date.now();
       return;
     }
-    if (u.installed !== view.update.installed) {
-      reopenPanel();
-      return;
-    }
-    if (u.installing) {
+    if (u.installing && u.installed === view.update.installed) {
       state.update = u;
       renderUpdate();
       return;
-    }
-    // A disconnected POST may not have reached the server. An earlier
-    // successful installation isn't evidence for the requested target.
-    if (!u.result && !u.unavailable || u.result === "updated" && view.update.target && u.target !== view.update.target) {
-      u.error = updateUnknown;
     }
     display({ ...view, update: u });
   } catch (error) {
@@ -624,13 +630,13 @@ async function run(action, data, attempt = 0) {
   setError("import-error");
   loading(action, true);
   try {
-    const result = await request(action, data);
+    const result = await request(action, data, target);
     if (action !== "state" && action !== "login") updates?.postMessage("changed");
     if (action === "logout") {
       signedOut();
       return;
     }
-    display(result, ["import", "refresh", "login"].includes(action));
+    if (!display(result, ["import", "refresh", "login"].includes(action))) return;
     if (success[action]) {
       notice(result.unchanged ? "Эта локация уже выбрана. Настройки не изменились." : renewing ? "Параметры обновлены. Локация сохранена." : success[action]);
       window.scrollTo(0, 0);
@@ -670,7 +676,7 @@ async function run(action, data, attempt = 0) {
     // Reload the live view after a conflict or a failed restart. Never retry a write.
     if (refresh) {
       try {
-        display(await request("state"));
+        if (!display(await request("state"))) return;
         if (!uncertainWrite && revision !== state.revision) updates?.postMessage("changed");
       } catch (refreshError) {
         if (refreshError.status === 401) { signedOut(refreshError.message); return; }
